@@ -3,3 +3,4 @@ node_modules/
 app-loction-5-firebase-adminsdk-fbsvc-d43e43975e.json
 serviceAccountKey.json
 *.log
+.env*
