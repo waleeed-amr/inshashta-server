@@ -5,6 +5,8 @@ const multer = require('multer');
 const axios = require('axios');
 const ImageKit = require('imagekit');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 // Keep these as static imports so Vercel's function tracer includes the
 // LiveKit SDK packages in the deployed serverless bundle.
 const { AccessToken } = require('livekit-server-sdk');
@@ -18,15 +20,23 @@ require('dotenv').config();
 process.env.FIREBASE_HTTP_KEEPALIVE = 'true';
 
 let imagekit = null;
-try {
-  imagekit = new ImageKit({
-    publicKey: process.env.IMAGEKIT_PUBLIC_KEY || "public_HdSnCP/v/OzMEMISVsztsoZGqi0=",
-    privateKey: process.env.IMAGEKIT_PRIVATE_KEY || "private_pSOlbb0+klfxxnft/DlTZ84eWZo=",
-    urlEndpoint: process.env.IMAGEKIT_URL_ENDPOINT || "https://ik.imagekit.io/LEDO"
-  });
-  console.log('✅ ImageKit initialized.');
-} catch (e) {
-  console.error('❌ ImageKit init failed:', e.message);
+if (
+  process.env.IMAGEKIT_PUBLIC_KEY &&
+  process.env.IMAGEKIT_PRIVATE_KEY &&
+  process.env.IMAGEKIT_URL_ENDPOINT
+) {
+  try {
+    imagekit = new ImageKit({
+      publicKey: process.env.IMAGEKIT_PUBLIC_KEY,
+      privateKey: process.env.IMAGEKIT_PRIVATE_KEY,
+      urlEndpoint: process.env.IMAGEKIT_URL_ENDPOINT
+    });
+    console.log('✅ ImageKit initialized.');
+  } catch (e) {
+    console.error('❌ ImageKit init failed:', e.message);
+  }
+} else {
+  console.warn('⚠️ ImageKit environment variables not configured.');
 }
 const app = express();
 app.use(cors());
@@ -53,15 +63,21 @@ const RATE_LIMIT_WINDOW = 60000; // 1 minute
 const MAX_REQUESTS = 150; // max requests per minute
 const MAX_RATE_LIMIT_KEYS = 20000;
 
-app.use('/api', (req, res, next) => {
-  // Allow health/warm requests unconditionally
-  if (req.path === '/warm' || req.path === '/health' || req.method === 'GET') return next();
-  
-  // Express only trusts forwarded addresses when trust proxy is configured.
+function getClientIp(req) {
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return String(forwarded || req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
+}
+
+app.use((req, res, next) => {
+  // Allow root health/warm checks unconditionally
+  if (req.path === '/' || req.path === '/api' || req.path === '/api/warm' || req.path === '/api/health') {
+    return next();
+  }
+
   // Bound the key length and map size so spoofed headers cannot grow memory forever.
-  const ip = String(req.ip || req.socket.remoteAddress || 'unknown').slice(0, 64);
+  const ip = getClientIp(req);
   const now = Date.now();
-  
+
   if (!rateLimitMap.has(ip)) {
     if (rateLimitMap.size >= MAX_RATE_LIMIT_KEYS) {
       const oldestKey = rateLimitMap.keys().next().value;
@@ -71,7 +87,6 @@ app.use('/api', (req, res, next) => {
   } else {
     const data = rateLimitMap.get(ip);
     if (now - data.startTime > RATE_LIMIT_WINDOW) {
-      // Reset window
       data.count = 1;
       data.startTime = now;
     } else {
@@ -112,22 +127,138 @@ const upload = multer({
 // Initialize Firebase Admin
 let notificationReplySigningSecret = '';
 try {
-  let serviceAccount;
+  let serviceAccount = null;
   if (process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON) {
     serviceAccount = JSON.parse(process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON);
   } else {
-    serviceAccount = require('./app-loction-5-firebase-adminsdk-fbsvc-d43e43975e.json');
+    const credPath = process.env.FIREBASE_ADMIN_CREDENTIALS_PATH
+      ? path.resolve(process.env.FIREBASE_ADMIN_CREDENTIALS_PATH)
+      : path.join(__dirname, 'app-loction-5-firebase-adminsdk-fbsvc-d43e43975e.json');
+    if (fs.existsSync(credPath)) {
+      serviceAccount = JSON.parse(fs.readFileSync(credPath, 'utf8'));
+    }
   }
-  admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
-  notificationReplySigningSecret = process.env.NOTIFICATION_REPLY_SIGNING_SECRET
-    || serviceAccount.private_key
-    || '';
-  console.log('✅ Firebase Admin SDK initialized.');
+  if (serviceAccount) {
+    admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+    notificationReplySigningSecret = process.env.NOTIFICATION_REPLY_SIGNING_SECRET
+      || serviceAccount.private_key
+      || '';
+    console.log('✅ Firebase Admin SDK initialized.');
+  } else {
+    console.error('❌ Firebase Admin credentials not configured. Set GOOGLE_APPLICATION_CREDENTIALS_JSON.');
+  }
 } catch (e) {
   console.error('❌ Firebase init failed:', e.message);
 }
 
 const db = admin.apps.length ? admin.firestore() : null;
+
+// ==========================================
+// 🔐 AUTHENTICATION & AUTHORIZATION HELPERS
+// ==========================================
+async function verifyFirebaseToken(req, res) {
+  if (!admin.apps.length) {
+    res.status(503).json({ error: 'Authentication service is unavailable' });
+    return null;
+  }
+  const bearer = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
+  if (!bearer) {
+    res.status(401).json({ error: 'Firebase authentication required' });
+    return null;
+  }
+  try {
+    return await admin.auth().verifyIdToken(bearer[1]);
+  } catch {
+    res.status(401).json({ error: 'Invalid or expired Firebase token' });
+    return null;
+  }
+}
+
+async function isUidAdmin(identity) {
+  if (!identity || !db) return false;
+  const [userDoc, adminDoc] = await Promise.all([
+    db.collection('Users').doc(identity.uid).get(),
+    db.collection('Admins').doc(identity.uid).get(),
+  ]);
+  if (adminDoc.exists && adminDoc.data()?.active !== false) return true;
+  if (userDoc.exists && userDoc.data()?.admin === true) return true;
+  const envAdminEmail = String(process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+  if (envAdminEmail && String(identity.email || '').toLowerCase() === envAdminEmail) return true;
+  return false;
+}
+
+async function verifyAdminCaller(req, res) {
+  const identity = await verifyFirebaseToken(req, res);
+  if (!identity) return null;
+  if (!db) {
+    res.status(503).json({ error: 'Database unavailable' });
+    return null;
+  }
+  try {
+    const allowed = await isUidAdmin(identity);
+    if (!allowed) {
+      res.status(403).json({ error: 'Unauthorized - Admin access required' });
+      return null;
+    }
+    return identity;
+  } catch (err) {
+    console.error('[Admin Auth Error]', err.message);
+    res.status(500).json({ error: 'Failed to verify admin permissions' });
+    return null;
+  }
+}
+
+async function isUserChatParticipant(uid, matchId) {
+  if (!uid || typeof matchId !== 'string' || !matchId) return false;
+  if (matchId.startsWith('dm_')) {
+    const parts = matchId.slice(3).split('_').filter(Boolean);
+    return parts.length === 2 && parts.includes(uid);
+  }
+  if (matchId.startsWith('group_')) {
+    const groupData = await getCachedDoc('Groups', matchId.slice(6));
+    return Array.isArray(groupData?.members) && groupData.members.includes(uid);
+  }
+  const matchData = await getCachedDoc('Matches', matchId);
+  return (Array.isArray(matchData?.players) && matchData.players.includes(uid)) || matchData?.leaderId === uid;
+}
+
+async function isUserChatModerator(uid, matchId, identity = null) {
+  if (await isUidAdmin(identity || { uid })) return true;
+  if (typeof matchId !== 'string' || !matchId) return false;
+  if (matchId.startsWith('group_')) {
+    const groupData = await getCachedDoc('Groups', matchId.slice(6));
+    return groupData?.createdBy === uid;
+  }
+  if (!matchId.startsWith('dm_')) {
+    const matchData = await getCachedDoc('Matches', matchId);
+    return matchData?.leaderId === uid;
+  }
+  return false;
+}
+
+// ==========================================
+// 🔑 RECOVERY PIN CRYPTO HELPERS (scryptSync)
+// ==========================================
+function hashRecoveryPin(pin) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(pin, salt, 64).toString('hex');
+  return { salt, hash };
+}
+
+function verifyRecoveryPin(pin, salt, expectedHashHex) {
+  if (typeof pin !== 'string' || typeof salt !== 'string' || typeof expectedHashHex !== 'string') return false;
+  try {
+    const derived = crypto.scryptSync(pin, salt, 64);
+    const expected = Buffer.from(expectedHashHex, 'hex');
+    return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function normalizeDeviceIdValue(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
 
 function createNotificationReplyToken(userId, matchId) {
   if (!notificationReplySigningSecret) return '';
@@ -151,6 +282,35 @@ function verifyNotificationReplyToken(token, matchId) {
   try {
     const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
     if (typeof claims.uid !== 'string' || !claims.uid || claims.matchId !== matchId
+      || !Number.isFinite(claims.exp) || claims.exp < Date.now()) return null;
+    return claims;
+  } catch {
+    return null;
+  }
+}
+
+function createMessageDeliveryToken(userId, messageId) {
+  if (!notificationReplySigningSecret || typeof messageId !== 'string' || !messageId) return '';
+  const payload = Buffer.from(JSON.stringify({
+    uid: userId,
+    messageId,
+    exp: Date.now() + 24 * 60 * 60 * 1000,
+  })).toString('base64url');
+  const signature = crypto.createHmac('sha256', notificationReplySigningSecret).update(payload).digest('base64url');
+  return `${payload}.${signature}`;
+}
+
+function verifyMessageDeliveryToken(token, messageId) {
+  if (typeof token !== 'string' || token.length > 2048 || !notificationReplySigningSecret) return null;
+  const [payload, signature, extra] = token.split('.');
+  if (!payload || !signature || extra !== undefined) return null;
+  const expected = crypto.createHmac('sha256', notificationReplySigningSecret).update(payload).digest();
+  let actual;
+  try { actual = Buffer.from(signature, 'base64url'); } catch { return null; }
+  if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return null;
+  try {
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (typeof claims.uid !== 'string' || !claims.uid || claims.messageId !== messageId
       || !Number.isFinite(claims.exp) || claims.exp < Date.now()) return null;
     return claims;
   } catch {
@@ -353,6 +513,7 @@ async function sendFCMAndSave({ tokens, userIds, title, body, data, type, target
             data: {
               ...stringifiedData,
               recipientUserId: userId,
+              ...(typeof data?.messageId === 'string' ? { deliveryReceiptToken: createMessageDeliveryToken(userId, data.messageId) } : {}),
               ...(type === 'delete_message' ? {} : {
                 replyToken: createNotificationReplyToken(userId, String(targetId || data?.matchId || '')),
               }),
@@ -466,16 +627,21 @@ app.get('/api/warm', (req, res) => {
 // ==========================================
 // Cloudinary Authentication Endpoint (Signed Uploads)
 // ==========================================
-app.get('/api/cloudinary-sign', (req, res) => {
+app.get('/api/cloudinary-sign', async (req, res) => {
+  const identity = await verifyFirebaseToken(req, res);
+  if (!identity) return;
   try {
-    const timestamp = Math.round((new Date).getTime() / 1000);
-    const apiSecret = "7bmJ3dti_Hn_Byuf38Awgjk9D5c";
-    const apiKey = "566119222639312";
-    const cloudName = "dd07kmewo";
-    
+    const timestamp = Math.round(Date.now() / 1000);
+    const apiSecret = process.env.CLOUDINARY_API_SECRET;
+    const apiKey = process.env.CLOUDINARY_API_KEY;
+    const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
+    if (!apiSecret || !apiKey || !cloudName) {
+      return res.status(503).json({ error: 'Cloudinary is not configured on the server.' });
+    }
+
     // Cloudinary signature requires params to be alphabetically sorted
     const signature = crypto.createHash('sha1').update(`timestamp=${timestamp}${apiSecret}`).digest('hex');
-    
+
     res.json({
       signature,
       timestamp,
@@ -491,10 +657,12 @@ app.get('/api/cloudinary-sign', (req, res) => {
 // ==========================================
 // ImageKit.io Authentication Endpoint
 // ==========================================
-app.get('/api/imagekit-auth', (req, res) => {
+app.get('/api/imagekit-auth', async (req, res) => {
+  const identity = await verifyFirebaseToken(req, res);
+  if (!identity) return;
   try {
     if (!imagekit) {
-      return res.status(500).json({ error: 'ImageKit is not configured. Missing environment variables.' });
+      return res.status(503).json({ error: 'ImageKit is not configured. Missing environment variables.' });
     }
     const result = imagekit.getAuthenticationParameters();
     res.json(result);
@@ -511,21 +679,20 @@ app.post('/api/notify-message', async (req, res) => {
   const requestStartedAt = Date.now();
   try {
     if (!db) return res.status(500).json({ error: 'DB not available' });
-    const { matchId, senderId, text } = req.body;
-    const bearer = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
-    if (!bearer) return res.status(401).json({ error: 'Firebase authentication required' });
-    let authenticatedUser;
-    try {
-      authenticatedUser = await admin.auth().verifyIdToken(bearer[1]);
-    } catch {
-      return res.status(401).json({ error: 'Invalid or expired Firebase token' });
-    }
-    if (typeof senderId !== 'string' || authenticatedUser.uid !== senderId) {
-      return res.status(403).json({ error: 'Sender identity mismatch' });
-    }
+    const authenticatedUser = await verifyFirebaseToken(req, res);
+    if (!authenticatedUser) return;
+
+    const senderId = authenticatedUser.uid;
+    const { matchId, text, messageId } = req.body || {};
     if (typeof matchId !== 'string' || matchId.length < 1 || matchId.length > 320 || matchId.includes('/')
-      || typeof text !== 'string' || text.length > 4000) {
+      || typeof text !== 'string' || text.length > 4000
+      || (messageId !== undefined && (typeof messageId !== 'string' || messageId.length < 1 || messageId.length > 128 || messageId.includes('/')))) {
       return res.status(400).json({ error: 'Valid matchId and message text are required' });
+    }
+
+    const isParticipant = await isUserChatParticipant(senderId, matchId);
+    if (!isParticipant) {
+      return res.status(403).json({ error: 'Not a participant of this conversation' });
     }
 
     console.log(`\n📨 Notify message: matchId=${matchId}, senderId=${senderId}`);
@@ -567,7 +734,6 @@ app.post('/api/notify-message', async (req, res) => {
       chatName = senderName;
     } else if (isGroup) {
       // Group Chat: get all members' tokens via Batch Cache
-      const groupId = matchId.replace('group_', '');
       const groupData = resolvedGroupData;
       if (!groupData) return res.json({ success: true, sent: 0, reason: 'Group not found' });
       chatName = groupData.name || 'Group';
@@ -611,7 +777,7 @@ app.post('/api/notify-message', async (req, res) => {
       userIds,
       title,
       body,
-      data: { matchId, type: msgType, chatName, senderName, senderAvatar, senderIsVerified: isSenderVerified ? 'true' : 'false' },
+      data: { matchId, ...(messageId ? { messageId } : {}), type: msgType, chatName, senderName, senderAvatar, senderIsVerified: isSenderVerified ? 'true' : 'false' },
       type: msgType,
       targetId: matchId,
       senderName,
@@ -627,13 +793,19 @@ app.post('/api/notify-message', async (req, res) => {
 });
 
 // ==========================================
-// 2. Notify Join - Player joined a match
+// 2. Notify Join - Player joined a match or requested group join
 // ==========================================
 app.post('/api/notify-join', async (req, res) => {
   try {
     if (!db) return res.status(500).json({ error: 'DB not available' });
-    const { matchId, userId } = req.body;
-    if (!matchId || !userId) return res.status(400).json({ error: 'matchId and userId required' });
+    const identity = await verifyFirebaseToken(req, res);
+    if (!identity) return;
+
+    const userId = identity.uid;
+    const { matchId } = req.body || {};
+    if (typeof matchId !== 'string' || !matchId || matchId.includes('/') || matchId.length > 160) {
+      return res.status(400).json({ error: 'Valid matchId required' });
+    }
 
     console.log(`\n🤝 Notify join: matchId=${matchId}, userId=${userId}`);
 
@@ -642,13 +814,16 @@ app.post('/api/notify-join', async (req, res) => {
     const userName = userData ? userData.name : 'Player';
     const userAvatar = userData ? (userData.avatarUrl || '') : '';
 
-    // Get match info using Cache
+    // Check Matches first, then Groups fallback
     const matchData = await getCachedDoc('Matches', matchId);
-    if (!matchData) return res.json({ success: true, sent: 0, reason: 'Match not found' });
-    const matchName = matchData.name || 'Match';
-    const leaderId = matchData.leaderId;
+    const groupData = !matchData ? await getCachedDoc('Groups', matchId) : null;
+    if (!matchData && !groupData) return res.json({ success: true, sent: 0, reason: 'Target not found' });
 
-    // Notify the leader
+    const targetName = matchData ? (matchData.name || 'Match') : (groupData.name || 'Group');
+    const leaderId = matchData ? matchData.leaderId : groupData.createdBy;
+    const isGroupTarget = !matchData;
+
+    // Notify the leader/owner
     const tokens = [];
     const userIds = [];
 
@@ -660,17 +835,18 @@ app.post('/api/notify-join', async (req, res) => {
       }
     }
 
-    const title = `⚽ ${matchName}`;
-    const body = `${userName} joined the match! (${(matchData.players || []).length}/${matchData.maxPlayers || 14})`;
+    const body = isGroupTarget
+      ? `${userName} طلب الانضمام إلى ${targetName}`
+      : `${userName} joined the match! (${(matchData.players || []).length}/${matchData.maxPlayers || 14})`;
 
     const result = await sendFCMAndSave({
       tokens,
       userIds,
-      title: 'تفاعل جديد',
+      title: isGroupTarget ? `👥 ${targetName}` : 'تفاعل جديد',
       body: body,
-      data: { matchId, type: 'chat_reaction', senderName: userName, senderAvatar: userAvatar, senderIsVerified: 'false' },
+      data: { matchId: isGroupTarget ? `group_${matchId}` : matchId, type: 'chat_reaction', senderName: userName, senderAvatar: userAvatar, senderIsVerified: 'false' },
       type: 'chat_reaction',
-      targetId: matchId,
+      targetId: isGroupTarget ? `group_${matchId}` : matchId,
       senderName: userName,
       senderAvatar: userAvatar
     });
@@ -683,21 +859,19 @@ app.post('/api/notify-join', async (req, res) => {
 });
 
 // ==========================================
-// 3. Broadcast to ALL users
+// 3. Broadcast to ALL users (Admin Only via Firebase Token)
 // ==========================================
 app.post('/api/broadcast', async (req, res) => {
   try {
-    // Verify admin key
-    const adminKey = req.headers['x-admin-key'];
-    if (adminKey !== (process.env.ADMIN_KEY || 'inshashta2026')) {
-      return res.status(403).json({ error: 'Unauthorized - Admin access required' });
+    const adminIdentity = await verifyAdminCaller(req, res);
+    if (!adminIdentity) return;
+
+    const { title, message } = req.body || {};
+    if (typeof title !== 'string' || !title.trim() || typeof message !== 'string' || !message.trim()) {
+      return res.status(400).json({ error: 'title and message required' });
     }
 
-    if (!db) return res.status(500).json({ error: 'DB not available' });
-    const { title, message } = req.body;
-    if (!title || !message) return res.status(400).json({ error: 'title and message required' });
-
-    console.log(`\n📢 Broadcast: "${title}" - "${message}"`);
+    console.log(`\n📢 Broadcast by ${adminIdentity.uid}: "${title}" - "${message}"`);
 
     // Fetch all users with tokens and use the highly optimized sendFCMAndSave
     const usersSnap = await db.collection('Users').select('fcmToken').get();
@@ -714,13 +888,12 @@ app.post('/api/broadcast', async (req, res) => {
     console.log(`📢 Broadcasting to ${tokens.length} tokens...`);
 
     if (tokens.length > 0) {
-      // Await the main wrapper (the FCM sending and saving will happen in parallel background)
       const result = await sendFCMAndSave({
         tokens,
         userIds,
-        title,
-        body: message,
-        data: { type: 'global_broadcast', title, body: message },
+        title: title.trim(),
+        body: message.trim(),
+        data: { type: 'global_broadcast', title: title.trim(), body: message.trim() },
         type: 'global_broadcast',
         targetId: 'all',
         senderName: 'Admin',
@@ -729,7 +902,6 @@ app.post('/api/broadcast', async (req, res) => {
       console.log(`📢 Broadcast initiated for ${result.sent} devices.`);
     }
 
-    // Return immediately without waiting for the large stream/FCM
     res.json({ success: true, message: 'Broadcast started in background' });
   } catch (err) {
     console.error('[Broadcast Error]', err.message);
@@ -743,26 +915,44 @@ app.post('/api/broadcast', async (req, res) => {
 app.post('/api/notify-badge-request', async (req, res) => {
   try {
     if (!db) return res.status(500).json({ error: 'DB not available' });
-    const { userName, userId } = req.body;
-    if (!userName) return res.status(400).json({ error: 'userName required' });
+    const identity = await verifyFirebaseToken(req, res);
+    if (!identity) return;
+
+    const userId = identity.uid;
+    const senderData = await getCachedUser(userId);
+    const userName = String(senderData?.name || req.body?.userName || 'مستخدم').slice(0, 80);
 
     console.log(`\n🏅 Badge Request Notification: from ${userName} (${userId})`);
 
-    // Find admin user by email
-    const adminSnap = await db.collection('Users')
-      .where('email', '==', '01022763613@inshashta.app')
-      .limit(1)
-      .get();
+    const [adminsSnap, userAdminsSnap] = await Promise.all([
+      db.collection('Admins').get(),
+      db.collection('Users').where('admin', '==', true).get(),
+    ]);
+    const adminUids = new Set();
+    adminsSnap.forEach((d) => { if (d.data()?.active !== false) adminUids.add(d.id); });
+    userAdminsSnap.forEach((d) => adminUids.add(d.id));
 
-    if (adminSnap.empty) {
+    const envAdminEmail = String(process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+    if (adminUids.size === 0 && envAdminEmail) {
+      const emailSnap = await db.collection('Users').where('email', '==', envAdminEmail).limit(1).get();
+      emailSnap.forEach((d) => adminUids.add(d.id));
+    }
+
+    if (adminUids.size === 0) {
       return res.json({ success: true, sent: 0, reason: 'Admin not found' });
     }
 
-    const adminDoc = adminSnap.docs[0];
-    const adminData = adminDoc.data();
-    const adminId = adminDoc.id;
+    const adminUsers = await getCachedUsersBatch([...adminUids]);
+    const tokens = [];
+    const userIds = [];
+    Object.entries(adminUsers).forEach(([uid, data]) => {
+      if (data?.fcmToken) {
+        tokens.push(data.fcmToken);
+        userIds.push(uid);
+      }
+    });
 
-    if (!adminData.fcmToken) {
+    if (tokens.length === 0) {
       return res.json({ success: true, sent: 0, reason: 'Admin has no token' });
     }
 
@@ -770,13 +960,13 @@ app.post('/api/notify-badge-request', async (req, res) => {
     const body = `يوجد طلب توثيق حساب جديد من ${userName}`;
 
     const result = await sendFCMAndSave({
-      tokens: [adminData.fcmToken],
-      userIds: [adminId],
+      tokens,
+      userIds,
       title,
       body,
       data: { type: 'badge_request' },
       type: 'badge_request',
-      targetId: userId || '',
+      targetId: userId,
       senderName: userName,
       senderAvatar: ''
     });
@@ -794,17 +984,24 @@ app.post('/api/notify-badge-request', async (req, res) => {
 app.post('/api/notify-status-reaction', async (req, res) => {
   try {
     if (!db) return res.status(500).json({ error: 'DB not available' });
-    const { targetUserId, senderId, emoji } = req.body;
-    if (!targetUserId || !senderId || !emoji) {
-      return res.status(400).json({ error: 'targetUserId, senderId and emoji required' });
+    const identity = await verifyFirebaseToken(req, res);
+    if (!identity) return;
+
+    const senderId = identity.uid;
+    const { targetUserId, emoji } = req.body || {};
+    if (typeof targetUserId !== 'string' || !targetUserId || targetUserId.includes('/')
+      || typeof emoji !== 'string' || !emoji || emoji.length > 16) {
+      return res.status(400).json({ error: 'targetUserId and emoji required' });
     }
+    if (targetUserId === senderId) return res.json({ success: true, sent: 0, reason: 'Own status' });
 
     console.log(`\n💖 Notify Status Reaction: target=${targetUserId}, sender=${senderId}, emoji=${emoji}`);
 
-    const senderData = await getCachedUser(senderId);
+    const [senderData, targetData] = await Promise.all([
+      getCachedUser(senderId),
+      getCachedUser(targetUserId),
+    ]);
     const senderName = senderData ? senderData.name : 'مستخدم';
-    
-    const targetData = await getCachedUser(targetUserId);
     if (!targetData || !targetData.fcmToken) return res.json({ success: true, sent: 0, reason: 'No token' });
 
     const title = 'تفاعل جديد على حالتك';
@@ -835,20 +1032,30 @@ app.post('/api/notify-status-reaction', async (req, res) => {
 app.post('/api/notify-chat-reaction', async (req, res) => {
   try {
     if (!db) return res.status(500).json({ error: 'DB not available' });
-    const { matchId, targetUserId, senderId, emoji } = req.body;
-    if (!matchId || !targetUserId || !senderId || !emoji) {
-      return res.status(400).json({ error: 'matchId, targetUserId, senderId and emoji required' });
+    const identity = await verifyFirebaseToken(req, res);
+    if (!identity) return;
+
+    const senderId = identity.uid;
+    const { matchId, targetUserId, emoji } = req.body || {};
+    if (typeof matchId !== 'string' || !matchId || matchId.includes('/')
+      || typeof targetUserId !== 'string' || !targetUserId || targetUserId.includes('/')
+      || typeof emoji !== 'string' || !emoji || emoji.length > 16) {
+      return res.status(400).json({ error: 'matchId, targetUserId and emoji required' });
     }
 
     // Don't notify if reacting to own message
     if (targetUserId === senderId) return res.json({ success: true, sent: 0, reason: 'Own message' });
 
+    const isParticipant = await isUserChatParticipant(senderId, matchId);
+    if (!isParticipant) return res.status(403).json({ error: 'Not a participant of this conversation' });
+
     console.log(`\n💖 Notify Chat Reaction: matchId=${matchId}, target=${targetUserId}, sender=${senderId}, emoji=${emoji}`);
 
-    const senderData = await getCachedUser(senderId);
+    const [senderData, targetData] = await Promise.all([
+      getCachedUser(senderId),
+      getCachedUser(targetUserId),
+    ]);
     const senderName = senderData ? senderData.name : 'مستخدم';
-    
-    const targetData = await getCachedUser(targetUserId);
     if (!targetData || !targetData.fcmToken) return res.json({ success: true, sent: 0, reason: 'No token' });
 
     const isDM = matchId.startsWith('dm_');
@@ -985,6 +1192,35 @@ app.post('/api/reply-message', async (req, res) => {
 // ==========================================
 // LiveKit: short-lived room tokens for group and direct video calls
 // ==========================================
+app.post('/api/notify-delivered', async (req, res) => {
+  try {
+    if (!db) return res.status(503).json({ error: 'DB not available' });
+    const { messageId, deliveryReceiptToken } = req.body || {};
+    if (typeof messageId !== 'string' || messageId.length < 1 || messageId.length > 128 || messageId.includes('/')
+      || typeof deliveryReceiptToken !== 'string') {
+      return res.status(400).json({ error: 'Valid messageId and delivery receipt are required' });
+    }
+
+    const claims = verifyMessageDeliveryToken(deliveryReceiptToken, messageId);
+    if (!claims) return res.status(401).json({ error: 'Invalid or expired delivery receipt' });
+
+    const messageRef = db.collection('Messages').doc(messageId);
+    const messageSnapshot = await messageRef.get();
+    if (!messageSnapshot.exists) return res.status(404).json({ error: 'Message not found' });
+    const message = messageSnapshot.data();
+    const participants = Array.isArray(message.participants) ? message.participants : [];
+    if (!String(message.matchId || '').startsWith('dm_') || message.senderId === claims.uid || !participants.includes(claims.uid)) {
+      return res.status(403).json({ error: 'Receipt recipient does not belong to this message' });
+    }
+
+    await messageRef.update({ deliveredBy: admin.firestore.FieldValue.arrayUnion(claims.uid) });
+    return res.json({ success: true });
+  } catch (error) {
+    console.error('[Message Delivery Receipt] Could not record receipt:', error.code || error.message);
+    return res.status(500).json({ error: 'Could not record message delivery' });
+  }
+});
+
 app.post('/api/livekit/token', async (req, res) => {
   res.set('Cache-Control', 'no-store, private');
   if (!db || !admin.apps.length) return res.status(503).json({ error: 'Authentication service is unavailable' });
@@ -1068,9 +1304,17 @@ app.post('/api/livekit/token', async (req, res) => {
       roomName = `group-${groupId}`;
       userSnapshot = profileSnapshot;
     } else {
-      const [profileSnapshot, peerSnapshot] = await Promise.all([
+      const [profileSnapshot, peerSnapshot, asCalleeSnap, asCallerSnap] = await Promise.all([
         db.collection('Users').doc(authenticatedUser.uid).get(),
         db.collection('Users').doc(peerId).get(),
+        db.collection('WebRTCCalls')
+          .where('calleeId', '==', authenticatedUser.uid)
+          .where('status', 'in', ['ringing', 'connecting', 'connected'])
+          .get(),
+        db.collection('WebRTCCalls')
+          .where('calleeId', '==', peerId)
+          .where('status', 'in', ['ringing', 'connecting', 'connected'])
+          .get(),
       ]);
       if (!peerSnapshot.exists) return res.status(404).json({ error: 'User not found' });
       const callerBlocks = profileSnapshot.exists ? profileSnapshot.data()?.blockedUsers : [];
@@ -1079,6 +1323,12 @@ app.post('/api/livekit/token', async (req, res) => {
       if ((Array.isArray(callerBlocks) && callerBlocks.includes(peerId))
         || (Array.isArray(peerBlocks) && peerBlocks.includes(authenticatedUser.uid))) {
         return res.status(403).json({ error: 'Calls are unavailable between these users' });
+      }
+      const hasActiveDirectCall =
+        asCalleeSnap.docs.some((d) => d.data()?.callerId === peerId) ||
+        asCallerSnap.docs.some((d) => d.data()?.callerId === authenticatedUser.uid);
+      if (!hasActiveDirectCall) {
+        return res.status(403).json({ error: 'لا توجد مكالمة نشطة بين المستخدمين' });
       }
       if (peerData?.callSettings?.doNotDisturb === true) return res.status(409).json({ error: 'The user does not accept calls right now' });
       roomName = `direct-${[authenticatedUser.uid, peerId].sort().join('-')}`;
@@ -1373,12 +1623,10 @@ app.post('/api/notify-call', async (req, res) => {
 // ==========================================
 // ADMIN DASHBOARD: Server Stats
 // ==========================================
-app.get('/api/stats', (req, res) => {
-  const adminKey = req.headers['x-admin-key'];
-  if (adminKey !== (process.env.ADMIN_KEY || 'inshashta2026')) {
-    return res.status(403).json({ error: 'منطقة محظورة 🚫 - مسار محمي بكلمة مرور' });
-  }
-  
+app.get('/api/stats', async (req, res) => {
+  const adminIdentity = await verifyAdminCaller(req, res);
+  if (!adminIdentity) return;
+
   res.json({
     status: 'Running efficiently',
     version: '9.5.0',
@@ -1397,10 +1645,23 @@ app.get('/api/stats', (req, res) => {
 app.post('/api/delete-notification', async (req, res) => {
   try {
     if (!db) return res.status(500).json({ error: 'DB not available' });
-    const { matchId, isAdminDelete, adminName } = req.body;
-    if (!matchId) return res.status(400).json({ error: 'matchId required' });
-    
-    console.log(`\n🗑️ Delete notification requested for: matchId=${matchId}${isAdminDelete ? ` (Admin: ${adminName})` : ''}`);
+    const identity = await verifyFirebaseToken(req, res);
+    if (!identity) return;
+
+    const { matchId, isAdminDelete, adminName } = req.body || {};
+    if (typeof matchId !== 'string' || !matchId || matchId.includes('/') || matchId.length > 320) {
+      return res.status(400).json({ error: 'Valid matchId required' });
+    }
+
+    const isParticipant = await isUserChatParticipant(identity.uid, matchId);
+    if (!isParticipant) return res.status(403).json({ error: 'Not a participant of this conversation' });
+
+    let allowAdminLabel = false;
+    if (isAdminDelete) {
+      allowAdminLabel = await isUserChatModerator(identity.uid, matchId, identity);
+    }
+
+    console.log(`\n🗑️ Delete notification requested for: matchId=${matchId}${allowAdminLabel ? ` (Admin: ${adminName})` : ''}`);
 
     const isDM = matchId.startsWith('dm_');
     const isGroup = matchId.startsWith('group_');
@@ -1433,8 +1694,9 @@ app.post('/api/delete-notification', async (req, res) => {
 
     if (tokens.length === 0) return res.json({ success: true, sent: 0, reason: 'No tokens found' });
 
-    const deleteBody = isAdminDelete 
-      ? `🛡️ تم حذف رسالة بواسطة المشرف ${adminName || ''}`
+    const safeAdminName = typeof adminName === 'string' ? adminName.slice(0, 64) : '';
+    const deleteBody = allowAdminLabel 
+      ? `🛡️ تم حذف رسالة بواسطة المشرف ${safeAdminName}`
       : '🚫 تم حذف هذه الرسالة';
 
     // Send a message that overwrites the notification tag with "Message deleted"
@@ -1460,18 +1722,28 @@ app.post('/api/delete-notification', async (req, res) => {
   }
 });
 
-// API Reply Message was removed since native inline reply has been disabled in Android notification
-
 // ==========================================
 // 5. Mark notification as read
 // ==========================================
 app.post('/api/mark-read', async (req, res) => {
   try {
     if (!db) return res.status(500).json({ error: 'DB not available' });
-    const { notificationId } = req.body;
-    if (!notificationId) return res.status(400).json({ error: 'notificationId required' });
+    const identity = await verifyFirebaseToken(req, res);
+    if (!identity) return;
 
-    await db.collection('Notifications').doc(notificationId).update({ read: true });
+    const { notificationId } = req.body || {};
+    if (typeof notificationId !== 'string' || !notificationId || notificationId.includes('/') || notificationId.length > 160) {
+      return res.status(400).json({ error: 'Valid notificationId required' });
+    }
+
+    const notifRef = db.collection('Notifications').doc(notificationId);
+    const notifSnap = await notifRef.get();
+    if (!notifSnap.exists) return res.status(404).json({ error: 'Notification not found' });
+    if (notifSnap.data()?.userId !== identity.uid) {
+      return res.status(403).json({ error: 'Unauthorized to update this notification' });
+    }
+
+    await notifRef.update({ read: true });
     res.json({ success: true });
   } catch (err) {
     console.error('[Mark Read Error]', err.message);
@@ -1485,12 +1757,13 @@ app.post('/api/mark-read', async (req, res) => {
 app.post('/api/mark-all-read', async (req, res) => {
   try {
     if (!db) return res.status(500).json({ error: 'DB not available' });
-    const { userId } = req.body;
-    if (!userId) return res.status(400).json({ error: 'userId required' });
+    const identity = await verifyFirebaseToken(req, res);
+    if (!identity) return;
 
+    const userId = identity.uid;
     const batch = db.batch();
     const snap = await db.collection('Notifications')
-      .where('userId', 'in', [userId, 'all'])
+      .where('userId', '==', userId)
       .where('read', '==', false)
       .get();
 
@@ -1508,14 +1781,16 @@ app.post('/api/mark-all-read', async (req, res) => {
 });
 
 // ==========================================
-// 7. Send single notification (test)
+// 7. Send single notification (Admin Only)
 // ==========================================
 app.post('/send-notification', async (req, res) => {
+  const adminIdentity = await verifyAdminCaller(req, res);
+  if (!adminIdentity) return;
   try {
-    const { title, body, token } = req.body;
+    const { title, body, token } = req.body || {};
     if (!token) return res.status(400).json({ error: 'Token required' });
     const response = await admin.messaging().send({
-      notification: { title, body }, token
+      notification: { title: String(title || ''), body: String(body || '') }, token
     });
     console.log(`📲 Single notification sent: ${response}`);
     res.json({ success: true, messageId: response });
@@ -1526,14 +1801,16 @@ app.post('/send-notification', async (req, res) => {
 });
 
 // ==========================================
-// 8. Upload Image (JSON Base64 Mode)
+// 8. Upload Image (JSON Base64 Mode, Authenticated)
 // ==========================================
 app.post('/upload-image', async (req, res) => {
+  const identity = await verifyFirebaseToken(req, res);
+  if (!identity) return;
   try {
-    const { image } = req.body;
-    if (!image) return res.status(400).json({ error: 'No image provided' });
+    const { image } = req.body || {};
+    if (typeof image !== 'string' || !image) return res.status(400).json({ error: 'No image provided' });
     const apiKey = process.env.IMAGEBB_API_KEY;
-    if (!apiKey) return res.status(500).json({ error: 'IMAGEBB_API_KEY missing' });
+    if (!apiKey) return res.status(503).json({ error: 'Image upload service not configured' });
 
     // Clean base64 string (remove data:image/png;base64, prefix if exists)
     const base64Data = image.replace(/^data:image\/\w+;base64,/, "");
@@ -1545,7 +1822,7 @@ app.post('/upload-image', async (req, res) => {
     const response = await axios.post(`https://api.imgbb.com/1/upload?key=${apiKey}`, params, {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
     });
-    console.log(`📸 Image uploaded via ImgBB:`, response.data.data.url);
+    console.log(`📸 Image uploaded via ImgBB by ${identity.uid}:`, response.data.data.url);
     res.json({ success: true, url: response.data.data.url });
   } catch (err) {
     console.error('❌ Upload failed:', err.response?.data || err.message);
@@ -1554,18 +1831,28 @@ app.post('/upload-image', async (req, res) => {
 });
 
 // ==========================================
-// 9. Mute user
+// 9. Mute user (Authenticated Leader or Admin)
 // ==========================================
 app.post('/mute-user', async (req, res) => {
   try {
-    const { userId, leaderId, matchId, durationMinutes } = req.body;
     if (!db) return res.status(500).json({ error: 'DB not available' });
+    const identity = await verifyFirebaseToken(req, res);
+    if (!identity) return;
+
+    const leaderId = identity.uid;
+    const { userId, matchId, durationMinutes } = req.body || {};
+    if (typeof userId !== 'string' || !userId || userId.includes('/')
+      || typeof matchId !== 'string' || !matchId || matchId.includes('/')) {
+      return res.status(400).json({ error: 'Valid userId and matchId required' });
+    }
     const matchData = await getCachedDoc('Matches', matchId);
-    if (!matchData || matchData.leaderId !== leaderId) {
+    const isAppAdmin = await isUidAdmin(identity);
+    if ((!matchData || matchData.leaderId !== leaderId) && !isAppAdmin) {
       return res.status(403).json({ error: 'Unauthorized' });
     }
+    const safeMinutes = Math.min(10080, Math.max(1, Number(durationMinutes) || 5));
     const until = new Date();
-    until.setMinutes(until.getMinutes() + (durationMinutes || 5));
+    until.setMinutes(until.getMinutes() + safeMinutes);
     await db.collection('Users').doc(userId).update({
       mutedUntil: admin.firestore.Timestamp.fromDate(until)
     });
@@ -1576,27 +1863,36 @@ app.post('/mute-user', async (req, res) => {
 });
 
 // ==========================================
-// 10. Extract MediaFire Direct Link
+// 10. Extract MediaFire Direct Link (Authenticated + SSRF Guard)
 // ==========================================
 app.post('/api/mediafire-direct', async (req, res) => {
+  const identity = await verifyFirebaseToken(req, res);
+  if (!identity) return;
   try {
-    const { url } = req.body;
-    if (!url || !url.includes('mediafire.com')) {
+    const { url } = req.body || {};
+    if (typeof url !== 'string' || url.length > 1000) {
+      return res.status(400).json({ error: 'Invalid MediaFire URL format' });
+    }
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return res.status(400).json({ error: 'Invalid MediaFire URL format' });
+    }
+    if (parsed.protocol !== 'https:' || (parsed.hostname !== 'mediafire.com' && !parsed.hostname.endsWith('.mediafire.com'))) {
       return res.status(400).json({ error: 'Invalid MediaFire URL format' });
     }
 
-    console.log(`\n🔗 Extracting direct link from: ${url}`);
-    
-    // Fetch the HTML from MediaFire
-    const response = await axios.get(url, {
+    console.log(`\n🔗 Extracting direct link from: ${parsed.toString()}`);
+
+    const response = await axios.get(parsed.toString(), {
+      timeout: 10000,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.4896.127 Safari/537.36'
       }
     });
-    
-    const html = response.data;
-    
-    // Try to find the download button URL (usually id="downloadButton")
+
+    const html = String(response.data || '');
     const regexps = [
       /id="downloadButton" href="([^"]+)"/i,
       /class="input pov" href="([^"]+)"/i,
@@ -1613,7 +1909,6 @@ app.post('/api/mediafire-direct', async (req, res) => {
     }
 
     if (!directUrl) {
-       // Look for general download structure if the above fails
        const fallbackMatch = html.match(/"([^"]+\.mediafire\.com\/download\/[^"]+)"/);
        if (fallbackMatch && fallbackMatch[1]) directUrl = fallbackMatch[1];
     }
@@ -1625,7 +1920,6 @@ app.post('/api/mediafire-direct', async (req, res) => {
       console.error('❌ Could not find direct URL in HTML');
       return res.status(404).json({ error: 'Direct link not found' });
     }
-    
   } catch (err) {
     console.error('[MediaFire Error]', err.message);
     res.status(500).json({ error: err.message });
@@ -1638,30 +1932,18 @@ app.post('/api/mediafire-direct', async (req, res) => {
 app.get('/api/health', async (req, res) => {
   const health = {
     server: 'running',
-    version: '9.2.0',
+    version: '9.5.0',
     firebase: !!admin.apps.length,
     firestore: !!db,
     timestamp: new Date().toISOString()
   };
 
-  if (db) {
-    try {
-      const usersCount = await db.collection('Users').count().get();
-      health.usersCount = usersCount.data().count;
-      const tokensSnap = await db.collection('Users').where('fcmToken', '!=', '').get();
-      health.usersWithTokens = tokensSnap.size;
-    } catch (err) {
-      health.dbError = err.message;
-    }
-  }
-
   res.json(health);
 });
 
 // Authenticated, privacy-bounded client diagnostics. Reports are written by
-// Admin SDK and can only be listed/triaged by the designated admin account.
+// Admin SDK and can only be listed/triaged by verified admins.
 const consoleIssueRateMap = new Map();
-const CONSOLE_ADMIN_EMAIL = '01022763613@inshashta.app';
 const consoleIssueRateCleanup = setInterval(() => {
   const now = Date.now();
   for (const [uid, rate] of consoleIssueRateMap.entries()) {
@@ -1677,27 +1959,8 @@ function cleanConsoleIssueText(value, maxLength) {
     .slice(0, maxLength);
 }
 
-async function verifyConsoleIssueCaller(req, res, requireAdmin = false) {
-  const token = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i)?.[1];
-  if (!token) {
-    res.status(401).json({ error: 'Authentication required' });
-    return null;
-  }
-  try {
-    const identity = await admin.auth().verifyIdToken(token);
-    if (requireAdmin && String(identity.email || '').toLowerCase() !== CONSOLE_ADMIN_EMAIL) {
-      res.status(403).json({ error: 'Admin access required' });
-      return null;
-    }
-    return identity;
-  } catch {
-    res.status(401).json({ error: 'Invalid authentication token' });
-    return null;
-  }
-}
-
 app.post('/api/client-issues', async (req, res) => {
-  const identity = await verifyConsoleIssueCaller(req, res);
+  const identity = await verifyFirebaseToken(req, res);
   if (!identity) return;
   if (!db) return res.status(503).json({ error: 'Issue storage unavailable' });
 
@@ -1770,9 +2033,8 @@ app.post('/api/client-issues', async (req, res) => {
 });
 
 app.get('/api/admin/client-issues', async (req, res) => {
-  const identity = await verifyConsoleIssueCaller(req, res, true);
+  const identity = await verifyAdminCaller(req, res);
   if (!identity) return;
-  if (!db) return res.status(503).json({ error: 'Issue storage unavailable' });
   try {
     const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : '';
     if (cursor && !/^[A-Za-z0-9_-]{1,150}$/.test(cursor)) {
@@ -1803,9 +2065,8 @@ app.get('/api/admin/client-issues', async (req, res) => {
 });
 
 app.patch('/api/admin/client-issues/:issueId', async (req, res) => {
-  const identity = await verifyConsoleIssueCaller(req, res, true);
+  const identity = await verifyAdminCaller(req, res);
   if (!identity) return;
-  if (!db) return res.status(503).json({ error: 'Issue storage unavailable' });
   const issueId = String(req.params.issueId || '');
   const status = req.body?.status;
   if (!/^[A-Za-z0-9_-]{1,150}$/.test(issueId) || !['open', 'resolved'].includes(status)) {
@@ -1826,33 +2087,27 @@ app.patch('/api/admin/client-issues/:issueId', async (req, res) => {
 });
 
 // ==========================================
-// 12. Admin: Reset User Password (FREE)
+// 12. Admin: User Management (Token + Firestore Admin Verified)
 // ==========================================
 app.post('/api/admin/reset-password', asyncHandler(async (req, res) => {
-  // Verify admin key
-  const adminKey = req.headers['x-admin-key'];
-  if (adminKey !== (process.env.ADMIN_KEY || 'inshashta2026')) {
-    return res.status(403).json({ error: 'Unauthorized - Admin access required' });
-  }
+  const adminIdentity = await verifyAdminCaller(req, res);
+  if (!adminIdentity) return;
 
-  const { phone, newPassword } = req.body;
+  const { phone, newPassword } = req.body || {};
   if (!phone || !newPassword) {
     return res.status(400).json({ error: 'phone and newPassword are required' });
   }
-  if (newPassword.length < 6) {
+  if (typeof newPassword !== 'string' || newPassword.length < 6) {
     return res.status(400).json({ error: 'Password must be at least 6 characters' });
   }
 
-  const cleanPhone = phone.trim().replace(/[\s-]/g, '');
+  const cleanPhone = String(phone).trim().replace(/[\s-]/g, '');
   const fakeEmail = `${cleanPhone}@inshashta.app`;
 
-  console.log(`\n🔑 Admin password reset for: ${fakeEmail}`);
+  console.log(`\n🔑 Admin password reset by ${adminIdentity.uid} for: ${fakeEmail}`);
 
   try {
-    // 1. Find user by email (fake email from phone)
     const userRecord = await admin.auth().getUserByEmail(fakeEmail);
-    
-    // 2. Update password
     await admin.auth().updateUser(userRecord.uid, { password: newPassword });
 
     console.log(`✅ Password reset successful for UID: ${userRecord.uid}`);
@@ -1870,39 +2125,326 @@ app.post('/api/admin/reset-password', asyncHandler(async (req, res) => {
   }
 }));
 
+app.post('/api/admin/verify-user', asyncHandler(async (req, res) => {
+  const adminIdentity = await verifyAdminCaller(req, res);
+  if (!adminIdentity) return;
+
+  const { targetUid, grant, badgeRequestId } = req.body || {};
+  if (typeof targetUid !== 'string' || !targetUid || targetUid.includes('/') || typeof grant !== 'boolean') {
+    return res.status(400).json({ error: 'targetUid and boolean grant are required' });
+  }
+
+  await db.collection('Users').doc(targetUid).update({
+    isVerified: grant,
+    badges: grant ? ['verified'] : []
+  });
+
+  if (typeof badgeRequestId === 'string' && badgeRequestId && !badgeRequestId.includes('/')) {
+    await db.collection('BadgeRequests').doc(badgeRequestId).update({
+      status: grant ? 'approved' : 'rejected',
+      processedAt: admin.firestore.FieldValue.serverTimestamp(),
+      processedBy: adminIdentity.uid
+    }).catch(() => {});
+  }
+
+  CacheStore.delete(`User_${targetUid}`);
+  res.json({ success: true });
+}));
+
+app.post('/api/admin/ban-user', asyncHandler(async (req, res) => {
+  const adminIdentity = await verifyAdminCaller(req, res);
+  if (!adminIdentity) return;
+
+  const { targetUid, reason } = req.body || {};
+  if (typeof targetUid !== 'string' || !targetUid || targetUid.includes('/')) {
+    return res.status(400).json({ error: 'Valid targetUid is required' });
+  }
+
+  const [userDoc, secretDoc] = await Promise.all([
+    db.collection('Users').doc(targetUid).get(),
+    db.collection('UserSecrets').doc(targetUid).get(),
+  ]);
+  const userData = userDoc.exists ? userDoc.data() : {};
+  const secretData = secretDoc.exists ? secretDoc.data() : {};
+  const banPayload = {
+    reason: typeof reason === 'string' ? reason.trim().slice(0, 500) : '',
+    bannedAt: admin.firestore.FieldValue.serverTimestamp(),
+    bannedBy: adminIdentity.uid,
+  };
+
+  const batch = db.batch();
+  batch.set(db.collection('BannedEntities').doc(targetUid), { ...banPayload, type: 'uid' });
+  if (userData?.phone) {
+    batch.set(db.collection('BannedEntities').doc(String(userData.phone)), { ...banPayload, type: 'phone' });
+  }
+  const deviceId = normalizeDeviceIdValue(secretData?.deviceId || userData?.deviceId || '');
+  if (deviceId) {
+    batch.set(db.collection('BannedEntities').doc(deviceId), { ...banPayload, type: 'device' });
+  }
+  await batch.commit();
+  res.json({ success: true, bannedDevice: Boolean(deviceId) });
+}));
+
+app.get('/api/admin/users-security', asyncHandler(async (req, res) => {
+  const adminIdentity = await verifyAdminCaller(req, res);
+  if (!adminIdentity) return;
+
+  const snap = await db.collection('UserSecrets').select('deviceId', 'recoveryPinHash').get();
+  const securityByUid = {};
+  snap.forEach((doc) => {
+    const data = doc.data() || {};
+    securityByUid[doc.id] = {
+      hasDevice: Boolean(data.deviceId),
+      hasRecoveryPin: Boolean(data.recoveryPinHash),
+    };
+  });
+  res.json({ success: true, securityByUid });
+}));
+
 // ==========================================
-// 12b. Self-Service: Device-Verified Password Reset
+// 12a. Account Secrets: Device Sync & Recovery PIN Setup
 // ==========================================
+app.post('/api/account/sync-device', asyncHandler(async (req, res) => {
+  if (!db) return res.status(503).json({ error: 'DB not available' });
+  const identity = await verifyFirebaseToken(req, res);
+  if (!identity) return;
+
+  const uid = identity.uid;
+  const incomingDeviceId = normalizeDeviceIdValue(req.body?.deviceId);
+  if (incomingDeviceId && (incomingDeviceId.length < 4 || incomingDeviceId.length > 256)) {
+    return res.status(400).json({ error: 'Invalid deviceId' });
+  }
+
+  const userRef = db.collection('Users').doc(uid);
+  const secretRef = db.collection('UserSecrets').doc(uid);
+  const [userSnap, secretSnap] = await Promise.all([userRef.get(), secretRef.get()]);
+
+  const userData = userSnap.exists ? userSnap.data() : {};
+  const secretData = secretSnap.exists ? secretSnap.data() : {};
+
+  const legacyDeviceId = normalizeDeviceIdValue(userData?.deviceId);
+  const finalDeviceId = incomingDeviceId || normalizeDeviceIdValue(secretData?.deviceId) || legacyDeviceId;
+
+  const secretUpdates = {
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  };
+  if (finalDeviceId) secretUpdates.deviceId = finalDeviceId;
+  if (!secretData?.recoveryPinHash && userData?.recoveryPinHash && userData?.recoveryPinSalt) {
+    secretUpdates.recoveryPinHash = userData.recoveryPinHash;
+    secretUpdates.recoveryPinSalt = userData.recoveryPinSalt;
+  }
+
+  await secretRef.set(secretUpdates, { merge: true });
+
+  // Strip sensitive fields from public Users document for backward migration
+  if (userSnap.exists && (userData?.deviceId !== undefined || userData?.recoveryPinHash !== undefined || userData?.recoveryPinSalt !== undefined)) {
+    await userRef.update({
+      deviceId: admin.firestore.FieldValue.delete(),
+      recoveryPinHash: admin.firestore.FieldValue.delete(),
+      recoveryPinSalt: admin.firestore.FieldValue.delete(),
+    }).catch(() => {});
+  }
+
+  const hasRecoveryPin = Boolean(secretData?.recoveryPinHash || secretUpdates.recoveryPinHash);
+  res.json({ success: true, hasRecoveryPin, hasDeviceId: Boolean(finalDeviceId) });
+}));
+
+app.post('/api/account/setup-recovery-pin', asyncHandler(async (req, res) => {
+  if (!db) return res.status(503).json({ error: 'DB not available' });
+  const identity = await verifyFirebaseToken(req, res);
+  if (!identity) return;
+
+  const uid = identity.uid;
+  const recoveryPin = typeof req.body?.recoveryPin === 'string' ? req.body.recoveryPin.trim() : '';
+  if (!/^\d{6}$/.test(recoveryPin)) {
+    return res.status(400).json({ error: 'invalid_pin', message: 'يجب أن يتكون رمز الاسترداد من 6 أرقام' });
+  }
+
+  const incomingDeviceId = normalizeDeviceIdValue(req.body?.deviceId);
+  if (incomingDeviceId && (incomingDeviceId.length < 4 || incomingDeviceId.length > 256)) {
+    return res.status(400).json({ error: 'invalid_device', message: 'معرّف الجهاز غير صالح' });
+  }
+
+  const userRef = db.collection('Users').doc(uid);
+  const secretRef = db.collection('UserSecrets').doc(uid);
+  const [userSnap, secretSnap] = await Promise.all([userRef.get(), secretRef.get()]);
+  const userData = userSnap.exists ? userSnap.data() : {};
+  const secretData = secretSnap.exists ? secretSnap.data() : {};
+
+  const finalDeviceId = incomingDeviceId || normalizeDeviceIdValue(secretData?.deviceId) || normalizeDeviceIdValue(userData?.deviceId);
+  const { salt, hash } = hashRecoveryPin(recoveryPin);
+
+  await secretRef.set({
+    ...(finalDeviceId ? { deviceId: finalDeviceId } : {}),
+    recoveryPinHash: hash,
+    recoveryPinSalt: salt,
+    recoveryPinUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  }, { merge: true });
+
+  if (userSnap.exists && (userData?.deviceId !== undefined || userData?.recoveryPinHash !== undefined || userData?.recoveryPinSalt !== undefined)) {
+    await userRef.update({
+      deviceId: admin.firestore.FieldValue.delete(),
+      recoveryPinHash: admin.firestore.FieldValue.delete(),
+      recoveryPinSalt: admin.firestore.FieldValue.delete(),
+    }).catch(() => {});
+  }
+
+  res.json({ success: true, message: 'تم حفظ رمز الاسترداد بنجاح' });
+}));
+
+// ==========================================
+// 12b. Self-Service: Device + Recovery PIN Verified Password Reset
+// Rate Limit: Max 3 failed attempts per hour per phone or IP
+// ==========================================
+const RECOVERY_WINDOW_MS = 60 * 60 * 1000; // 1 hour
+const RECOVERY_MAX_FAILURES = 3;
+const recoveryMemoryLimiter = new Map();
+
+function getRecoveryLimiterKeys(ip, cleanPhone) {
+  const keys = [];
+  if (ip) keys.push({ id: crypto.createHash('sha256').update(`ip:${ip}`).digest('hex'), raw: `ip:${ip}` });
+  if (cleanPhone) keys.push({ id: crypto.createHash('sha256').update(`phone:${cleanPhone}`).digest('hex'), raw: `phone:${cleanPhone}` });
+  return keys;
+}
+
+async function checkRecoveryRateLimited(ip, cleanPhone) {
+  const now = Date.now();
+  const keys = getRecoveryLimiterKeys(ip, cleanPhone);
+  for (const key of keys) {
+    const mem = recoveryMemoryLimiter.get(key.id);
+    if (mem && now - mem.windowStart < RECOVERY_WINDOW_MS && mem.failures >= RECOVERY_MAX_FAILURES) {
+      return true;
+    }
+  }
+  if (!db || keys.length === 0) return false;
+  const refs = keys.map((k) => db.collection('RecoveryRateLimits').doc(k.id));
+  const snaps = await db.getAll(...refs);
+  for (let i = 0; i < snaps.length; i++) {
+    const snap = snaps[i];
+    if (!snap.exists) continue;
+    const data = snap.data() || {};
+    const windowStart = Number(data.windowStartMs || 0);
+    const failures = Number(data.failures || 0);
+    if (now - windowStart < RECOVERY_WINDOW_MS) {
+      recoveryMemoryLimiter.set(keys[i].id, { windowStart, failures });
+      if (failures >= RECOVERY_MAX_FAILURES) return true;
+    }
+  }
+  return false;
+}
+
+async function recordRecoveryFailure(ip, cleanPhone) {
+  const now = Date.now();
+  const keys = getRecoveryLimiterKeys(ip, cleanPhone);
+  for (const key of keys) {
+    const mem = recoveryMemoryLimiter.get(key.id);
+    if (!mem || now - mem.windowStart >= RECOVERY_WINDOW_MS) {
+      recoveryMemoryLimiter.set(key.id, { windowStart: now, failures: 1 });
+    } else {
+      mem.failures += 1;
+    }
+    if (recoveryMemoryLimiter.size > 10000) {
+      const oldest = recoveryMemoryLimiter.keys().next().value;
+      if (oldest) recoveryMemoryLimiter.delete(oldest);
+    }
+  }
+  if (!db || keys.length === 0) return;
+  await Promise.all(keys.map(async (key) => {
+    const ref = db.collection('RecoveryRateLimits').doc(key.id);
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const data = snap.exists ? snap.data() || {} : {};
+      const prevStart = Number(data.windowStartMs || 0);
+      const expired = !prevStart || now - prevStart >= RECOVERY_WINDOW_MS;
+      const nextFailures = expired ? 1 : Number(data.failures || 0) + 1;
+      const nextStart = expired ? now : prevStart;
+      tx.set(ref, {
+        windowStartMs: nextStart,
+        failures: nextFailures,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+    }).catch(() => {});
+  }));
+}
+
+async function clearRecoveryFailures(cleanPhone) {
+  if (!cleanPhone) return;
+  const phoneKeyId = crypto.createHash('sha256').update(`phone:${cleanPhone}`).digest('hex');
+  recoveryMemoryLimiter.delete(phoneKeyId);
+  if (db) {
+    await db.collection('RecoveryRateLimits').doc(phoneKeyId).delete().catch(() => {});
+  }
+}
+
 app.post('/api/recover-account', asyncHandler(async (req, res) => {
   if (!db) return res.status(500).json({ error: 'DB not available' });
 
-  const { mode, phone, deviceId, newPassword, recoveryToken } = req.body || {};
+  const ip = getClientIp(req);
+  const { mode, phone, deviceId, recoveryPin, newPassword, recoveryToken } = req.body || {};
   if (!['verify', 'reset'].includes(mode) || typeof phone !== 'string') {
     return res.status(400).json({ error: 'invalid_request', message: 'طلب استعادة غير صالح' });
   }
-  if (mode === 'verify' && (typeof deviceId !== 'string' || deviceId.length < 4 || deviceId.length > 256)) {
-    return res.status(400).json({ error: 'invalid_device', message: 'تعذر التحقق من هذا الجهاز' });
+
+  const cleanPhone = phone.trim().replace(/[\s-]/g, '');
+  if (!cleanPhone || cleanPhone.length > 40) {
+    return res.status(400).json({ error: 'invalid_phone', message: 'رقم الهاتف غير صالح' });
+  }
+
+  if (await checkRecoveryRateLimited(ip, cleanPhone)) {
+    return res.status(429).json({
+      error: 'rate_limited',
+      message: 'تم تجاوز الحد المسموح (3 محاولات فاشلة). يرجى المحاولة مرة أخرى بعد ساعة.'
+    });
+  }
+
+  if (mode === 'verify') {
+    if (typeof deviceId !== 'string' || deviceId.length < 4 || deviceId.length > 256) {
+      await recordRecoveryFailure(ip, cleanPhone);
+      return res.status(400).json({ error: 'invalid_device', message: 'تعذر التحقق من هذا الجهاز' });
+    }
+    if (typeof recoveryPin !== 'string' || !/^\d{6}$/.test(recoveryPin.trim())) {
+      await recordRecoveryFailure(ip, cleanPhone);
+      return res.status(400).json({ error: 'invalid_pin', message: 'يرجى إدخال رمز الاسترداد المكوّن من 6 أرقام' });
+    }
   }
   if (mode === 'reset' && (typeof newPassword !== 'string' || newPassword.length < 6 || typeof recoveryToken !== 'string' || recoveryToken.length < 32 || recoveryToken.length > 256)) {
+    await recordRecoveryFailure(ip, cleanPhone);
     return res.status(400).json({ error: 'invalid_recovery', message: 'انتهت جلسة التحقق. ابدأ الاستعادة من جديد.' });
   }
 
-  const cleanPhone = phone.trim().replace(/[\s-]/g, '');
-  if (!cleanPhone || cleanPhone.length > 40) return res.status(400).json({ error: 'invalid_phone', message: 'رقم الهاتف غير صالح' });
   const fakeEmail = `${cleanPhone}@inshashta.app`;
 
   try {
     const userRecord = await admin.auth().getUserByEmail(fakeEmail);
     if (mode === 'verify') {
-      const userDoc = await db.collection('Users').doc(userRecord.uid).get();
-      if (!userDoc.exists) return res.status(404).json({ error: 'user_not_found', message: 'لا يوجد حساب مرتبط بهذا الرقم' });
+      const [userDoc, secretDoc] = await Promise.all([
+        db.collection('Users').doc(userRecord.uid).get(),
+        db.collection('UserSecrets').doc(userRecord.uid).get(),
+      ]);
+      if (!userDoc.exists) {
+        await recordRecoveryFailure(ip, cleanPhone);
+        return res.status(404).json({ error: 'user_not_found', message: 'لا يوجد حساب مرتبط بهذا الرقم' });
+      }
       const userData = userDoc.data() || {};
-      const normalizeDeviceId = (value) => typeof value === 'string' ? value.trim().toLowerCase() : '';
-      if (!normalizeDeviceId(userData.deviceId)) {
+      const secretData = secretDoc.exists ? secretDoc.data() || {} : {};
+      const storedDeviceId = normalizeDeviceIdValue(secretData.deviceId || userData.deviceId);
+
+      if (!storedDeviceId) {
+        await recordRecoveryFailure(ip, cleanPhone);
         return res.status(403).json({ error: 'no_device_registered', message: 'لا يوجد جهاز مسجل للحساب. تواصل مع الدعم لاستعادة آمنة.' });
       }
-      if (normalizeDeviceId(userData.deviceId) !== normalizeDeviceId(deviceId)) {
-        return res.status(403).json({ error: 'device_mismatch', message: 'معرّف هذا الجهاز لا يطابق الجهاز المسجل. تواصل مع الدعم لاستعادة آمنة.' });
+      if (storedDeviceId !== normalizeDeviceIdValue(deviceId)) {
+        await recordRecoveryFailure(ip, cleanPhone);
+        return res.status(403).json({ error: 'device_mismatch', message: 'بيانات التحقق غير متطابقة. تأكد من الجهاز ورمز الاسترداد.' });
+      }
+      if (!secretData.recoveryPinHash || !secretData.recoveryPinSalt) {
+        await recordRecoveryFailure(ip, cleanPhone);
+        return res.status(403).json({ error: 'no_recovery_pin', message: 'لم يتم تعيين رمز استرداد لهذا الحساب بعد. تواصل مع الدعم.' });
+      }
+      if (!verifyRecoveryPin(recoveryPin.trim(), secretData.recoveryPinSalt, secretData.recoveryPinHash)) {
+        await recordRecoveryFailure(ip, cleanPhone);
+        return res.status(403).json({ error: 'invalid_recovery_pin', message: 'رمز الاسترداد غير صحيح.' });
       }
 
       // Verification must never change the password. Return a short-lived,
@@ -1913,15 +2455,15 @@ app.post('/api/recover-account', asyncHandler(async (req, res) => {
         priorChallenges.docs.forEach((document) => batch.delete(document.ref));
         await batch.commit();
       }
-      const recoveryToken = crypto.randomBytes(32).toString('hex');
-      const tokenHash = crypto.createHash('sha256').update(recoveryToken).digest('hex');
+      const issuedToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = crypto.createHash('sha256').update(issuedToken).digest('hex');
       await db.collection('PasswordRecoveryChallenges').doc(tokenHash).set({
         uid: userRecord.uid,
         phone: cleanPhone,
         createdAt: admin.firestore.FieldValue.serverTimestamp(),
         expiresAt: new Date(Date.now() + 10 * 60 * 1000),
       });
-      return res.json({ success: true, recoveryToken, userName: userData.name || '' });
+      return res.json({ success: true, recoveryToken: issuedToken, userName: userData.name || '' });
     }
 
     const tokenHash = crypto.createHash('sha256').update(recoveryToken).digest('hex');
@@ -1931,14 +2473,17 @@ app.post('/api/recover-account', asyncHandler(async (req, res) => {
     const expiry = challenge?.expiresAt?.toMillis?.() ?? new Date(challenge?.expiresAt || 0).getTime();
     if (!challenge || challenge.uid !== userRecord.uid || challenge.phone !== cleanPhone || !Number.isFinite(expiry) || expiry <= Date.now()) {
       if (challengeSnapshot.exists) await challengeRef.delete().catch(() => {});
+      await recordRecoveryFailure(ip, cleanPhone);
       return res.status(403).json({ error: 'recovery_expired', message: 'انتهت جلسة التحقق. ابدأ الاستعادة من جديد.' });
     }
     await admin.auth().updateUser(userRecord.uid, { password: newPassword });
     await challengeRef.delete();
+    await clearRecoveryFailures(cleanPhone);
     const userDoc = await db.collection('Users').doc(userRecord.uid).get();
     return res.json({ success: true, message: 'تم إعادة تعيين كلمة المرور بنجاح!', userName: userDoc.data()?.name || '' });
   } catch (err) {
     if (err.code === 'auth/user-not-found') {
+      await recordRecoveryFailure(ip, cleanPhone);
       return res.status(404).json({ error: 'user_not_found', message: 'لا يوجد حساب مرتبط بهذا الرقم' });
     }
     console.error('❌ Self-service recovery failed:', err.message);
@@ -1947,25 +2492,28 @@ app.post('/api/recover-account', asyncHandler(async (req, res) => {
 }));
 
 // ==========================================
-// 13. Gemini AI Chat Proxy
+// 13. Gemini AI Chat Proxy (Authenticated + Rate Limited)
 // ==========================================
 const aiRateLimitMap = new Map();
 const AI_RATE_LIMIT_WINDOW = 60000; // 1 minute
 const AI_MAX_REQUESTS = 30; // 30 AI requests per minute per user
 
 app.post('/api/ai/chat', asyncHandler(async (req, res) => {
-  const GEMINI_API_KEY = process.env.GEMINI_API_KEY || 'AIzaSyDDQMlVeTWqWZp92X06bFH_E0jq_0QvqN0';
+  const identity = await verifyFirebaseToken(req, res);
+  if (!identity) return;
+
+  const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
   if (!GEMINI_API_KEY) {
-    return res.status(500).json({ error: 'Gemini API key not configured' });
+    return res.status(503).json({ error: 'Gemini API key not configured' });
   }
 
-  const { message, history, userId } = req.body;
-  if (!message) {
+  const { message, history } = req.body || {};
+  if (typeof message !== 'string' || !message.trim()) {
     return res.status(400).json({ error: 'message is required' });
   }
 
-  // Per-user rate limiting for AI
-  const rateLimitKey = userId || req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+  // Per-user rate limiting for AI using verified UID
+  const rateLimitKey = identity.uid;
   const now = Date.now();
   if (aiRateLimitMap.has(rateLimitKey)) {
     const data = aiRateLimitMap.get(rateLimitKey);
@@ -1974,12 +2522,15 @@ app.post('/api/ai/chat', asyncHandler(async (req, res) => {
       data.startTime = now;
     } else {
       data.count++;
-      // Limit removed for admin usage 
-      // if (data.count > AI_MAX_REQUESTS) {
-      //   return res.status(429).json({ error: 'لقد تجاوزت الحد المسموح. حاول مرة أخرى بعد دقيقة.' });
-      // }
+      if (data.count > AI_MAX_REQUESTS) {
+        return res.status(429).json({ error: 'لقد تجاوزت الحد المسموح. حاول مرة أخرى بعد دقيقة.' });
+      }
     }
   } else {
+    if (aiRateLimitMap.size > 20000) {
+      const oldestKey = aiRateLimitMap.keys().next().value;
+      if (oldestKey) aiRateLimitMap.delete(oldestKey);
+    }
     aiRateLimitMap.set(rateLimitKey, { count: 1, startTime: now });
   }
 
@@ -2042,7 +2593,7 @@ in shashta هو تطبيق دردشة وسوشيال ميديا بين الأص�
       validHistory.forEach(h => {
         contents.push({
           role: h.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: h.content }]
+          parts: [{ text: String(h.content || '').slice(0, 6000) }]
         });
       });
     }
@@ -2050,7 +2601,7 @@ in shashta هو تطبيق دردشة وسوشيال ميديا بين الأص�
     // Add current message
     contents.push({
       role: 'user',
-      parts: [{ text: message }]
+      parts: [{ text: message.slice(0, 6000) }]
     });
 
     // Call Gemini API
@@ -2112,11 +2663,15 @@ const aiRateLimitCleanup = setInterval(() => {
 aiRateLimitCleanup.unref?.();
 
 // ==========================================
-// 🔔 SECURITY: NEW LOGIN NOTIFICATION
+// 🔔 SECURITY: NEW LOGIN NOTIFICATION (Authenticated)
 // ==========================================
 app.post('/api/notify-new-login', async (req, res) => {
-  const { uid, deviceName } = req.body;
-  if (!uid || !deviceName) return res.status(400).json({ error: 'Missing data' });
+  const identity = await verifyFirebaseToken(req, res);
+  if (!identity) return;
+
+  const uid = identity.uid;
+  const deviceName = typeof req.body?.deviceName === 'string' ? req.body.deviceName.trim().slice(0, 100) : '';
+  if (!deviceName) return res.status(400).json({ error: 'Missing data' });
   try {
     const userData = await getCachedUser(uid);
     if (!userData) return res.status(404).json({ error: 'User not found' });
