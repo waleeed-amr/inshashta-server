@@ -118,6 +118,32 @@ const asyncHandler = (fn) => (req, res, next) => {
   Promise.resolve(fn(req, res, next)).catch(next);
 };
 
+const ACCOUNT_DELETE_PAGE_SIZE = 300;
+
+async function forEachFirestoreQueryPage(queryFactory, visitPage) {
+  let cursor = null;
+  let total = 0;
+  while (true) {
+    let pageQuery = queryFactory();
+    if (cursor) pageQuery = pageQuery.startAfter(cursor);
+    const snapshot = await pageQuery.limit(ACCOUNT_DELETE_PAGE_SIZE).get();
+    if (snapshot.empty) break;
+    await visitPage(snapshot.docs);
+    total += snapshot.size;
+    cursor = snapshot.docs[snapshot.docs.length - 1];
+    if (snapshot.size < ACCOUNT_DELETE_PAGE_SIZE) break;
+  }
+  return total;
+}
+
+async function mutateFirestoreQueryPages(queryFactory, mutateDocument) {
+  return forEachFirestoreQueryPage(queryFactory, async (documents) => {
+    const writer = db.bulkWriter();
+    documents.forEach((document) => mutateDocument(writer, document));
+    await writer.close();
+  });
+}
+
 const storage = multer.memoryStorage();
 const upload = multer({ 
   storage,
@@ -311,6 +337,40 @@ function verifyMessageDeliveryToken(token, messageId) {
   try {
     const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
     if (typeof claims.uid !== 'string' || !claims.uid || claims.messageId !== messageId
+      || !Number.isFinite(claims.exp) || claims.exp < Date.now()) return null;
+    return claims;
+  } catch {
+    return null;
+  }
+}
+
+function createCallNotificationActionToken(userId, callId, action, ttlMs) {
+  if (!notificationReplySigningSecret || !userId || !callId || !['alert', 'decline', 'end'].includes(action)) return '';
+  const payload = Buffer.from(JSON.stringify({
+    scope: 'call_notification_action',
+    uid: userId,
+    callId,
+    action,
+    exp: Date.now() + ttlMs,
+  })).toString('base64url');
+  const signature = crypto.createHmac('sha256', notificationReplySigningSecret)
+    .update('call-notification-action:').update(payload).digest('base64url');
+  return `${payload}.${signature}`;
+}
+
+function verifyCallNotificationActionToken(token, callId, action) {
+  if (typeof token !== 'string' || token.length > 2048 || !notificationReplySigningSecret) return null;
+  const [payload, signature, extra] = token.split('.');
+  if (!payload || !signature || extra !== undefined) return null;
+  const expected = crypto.createHmac('sha256', notificationReplySigningSecret)
+    .update('call-notification-action:').update(payload).digest();
+  let actual;
+  try { actual = Buffer.from(signature, 'base64url'); } catch { return null; }
+  if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return null;
+  try {
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (claims.scope !== 'call_notification_action' || typeof claims.uid !== 'string' || !claims.uid
+      || claims.callId !== callId || claims.action !== action
       || !Number.isFinite(claims.exp) || claims.exp < Date.now()) return null;
     return claims;
   } catch {
@@ -1520,6 +1580,57 @@ app.get('/api/webrtc/ice', async (req, res) => {
 // ==========================================
 // WebRTC: Notify Incoming Call
 // ==========================================
+app.post('/api/call-notification-action', async (req, res) => {
+  try {
+    if (!db || !admin.apps.length) return res.status(503).json({ error: 'DB not available' });
+    const { callId, action, actionToken } = req.body || {};
+    if (typeof callId !== 'string' || !callId.startsWith('call_') || callId.length > 320 || callId.includes('/')
+      || !['alert', 'end'].includes(action)) {
+      return res.status(400).json({ error: 'Invalid call action' });
+    }
+    const claims = verifyCallNotificationActionToken(actionToken, callId, action);
+    if (!claims) return res.status(401).json({ error: 'Invalid or expired call action' });
+
+    const callRef = db.collection('WebRTCCalls').doc(callId);
+    const outcome = await db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(callRef);
+      if (!snapshot.exists) return 'unavailable';
+      const call = snapshot.data();
+      if (action === 'alert') {
+        if (call.calleeId !== claims.uid || call.status !== 'ringing') return 'unavailable';
+        if (call.calleeAlertedAt) return 'already-recorded';
+        transaction.update(callRef, { calleeAlertedAt: admin.firestore.FieldValue.serverTimestamp() });
+        return 'recorded';
+      }
+
+      if (action === 'decline') {
+        if (call.calleeId !== claims.uid || call.status !== 'ringing') return 'unavailable';
+        transaction.update(callRef, {
+          status: 'declined',
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+        return 'declined';
+      }
+
+      if (![call.callerId, call.calleeId].includes(claims.uid)
+        || !['ringing', 'connecting', 'connected'].includes(call.status)) return 'unavailable';
+      transaction.update(callRef, {
+        status: 'ended',
+        endedBy: claims.uid,
+        endedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+      return 'ended';
+    });
+
+    if (outcome === 'unavailable') return res.status(409).json({ success: false, reason: 'call_not_active' });
+    return res.json({ success: true, outcome });
+  } catch (error) {
+    console.warn('[Call Notification Action] Could not apply call action:', error.code || error.message);
+    return res.status(500).json({ error: 'Could not apply call action' });
+  }
+});
+
 app.post('/api/notify-call', async (req, res) => {
   try {
     if (!db || !admin.apps.length) return res.status(503).json({ error: 'DB not available' });
@@ -1566,8 +1677,9 @@ app.post('/api/notify-call', async (req, res) => {
     if (claim.error === 'blocked') return res.status(403).json({ error: 'Call is blocked' });
     if (claim.error === 'expired') return res.status(410).json({ error: 'Call invitation expired' });
     if (claim.error || !claim.callData && !claim.duplicate && !claim.pending) return res.status(403).json({ error: 'Invalid call invitation' });
-    if (claim.duplicate) return res.json({ success: true, duplicate: true, sent: 1, failed: 0 });
-    if (claim.pending) return res.status(409).json({ success: false, reason: 'call_push_in_progress', sent: 0 });
+    const callActionToken = createCallNotificationActionToken(callerId, callId, 'end', 24 * 60 * 60 * 1000);
+    if (claim.duplicate) return res.json({ success: true, duplicate: true, sent: 1, failed: 0, callActionToken });
+    if (claim.pending) return res.status(409).json({ success: false, reason: 'call_push_in_progress', sent: 0, callActionToken });
     const callData = claim.callData;
     const callerName = String(callData.callerName || 'مستخدم').slice(0, 64);
     const callerAvatar = String(callData.callerAvatar || '').slice(0, 1024);
@@ -1578,7 +1690,7 @@ app.post('/api/notify-call', async (req, res) => {
     if (!calleeData || !calleeData.fcmToken) {
        await callRef.update({ callPushLeaseId: admin.firestore.FieldValue.delete(), callPushLeaseUntil: admin.firestore.FieldValue.delete() }).catch(() => {});
        console.warn(`[Notify Call] Callee has no registered push token: ${calleeId}`);
-       return res.status(409).json({ success: false, reason: 'callee_no_push_token', sent: 0 });
+       return res.status(409).json({ success: false, reason: 'callee_no_push_token', sent: 0, callActionToken });
     }
 
     const title = 'مكالمة واردة';
@@ -1591,7 +1703,13 @@ app.post('/api/notify-call', async (req, res) => {
       userIds: [calleeId],
       title,
       body,
-      data: { type: 'INCOMING_CALL', callId, callerId, calleeId, callerName: callerName || '', callerAvatar: callerAvatar || '', callType },
+      data: {
+        type: 'INCOMING_CALL', callId, callerId, calleeId,
+        callerName: callerName || '', callerAvatar: callerAvatar || '', callType,
+        callAlertToken: createCallNotificationActionToken(calleeId, callId, 'alert', 2 * 60 * 1000),
+        callDeclineToken: createCallNotificationActionToken(calleeId, callId, 'decline', 2 * 60 * 1000),
+        callEndToken: createCallNotificationActionToken(calleeId, callId, 'end', 24 * 60 * 60 * 1000),
+      },
       type: 'INCOMING_CALL',
       targetId: callerId,
       senderName: callerName || '',
@@ -1611,9 +1729,9 @@ app.post('/api/notify-call', async (req, res) => {
 
     if (result.timedOut || result.sent === 0) {
       console.error(`[Notify Call] Push delivery failed for call ${callId}:`, JSON.stringify(result));
-      return res.status(502).json({ success: false, reason: 'push_delivery_failed', ...result });
+      return res.status(502).json({ success: false, reason: 'push_delivery_failed', ...result, callActionToken });
     }
-    return res.json({ success: result.failed === 0, ...result });
+    return res.json({ success: result.failed === 0, ...result, callActionToken });
   } catch (err) {
     console.error('[Notify Call Error]', err.message);
     res.status(500).json({ error: err.message });
@@ -2204,6 +2322,320 @@ app.get('/api/admin/users-security', asyncHandler(async (req, res) => {
 // ==========================================
 // 12a. Account Secrets: Device Sync & Recovery PIN Setup
 // ==========================================
+app.post('/api/account/delete', asyncHandler(async (req, res) => {
+  if (!db) return res.status(503).json({ error: 'database_unavailable', message: 'قاعدة البيانات غير متاحة الآن.' });
+  const identity = await verifyFirebaseToken(req, res);
+  if (!identity) return;
+  if (req.body?.confirmation !== 'DELETE') {
+    return res.status(400).json({ error: 'confirmation_required', message: 'تأكيد حذف الحساب غير مكتمل.' });
+  }
+
+  const authTime = Number(identity.auth_time || 0);
+  if (!authTime || Math.floor(Date.now() / 1000) - authTime > 5 * 60) {
+    return res.status(401).json({ error: 'recent_login_required', message: 'سجّل الدخول من جديد لتأكيد ملكية الحساب.' });
+  }
+
+  const uid = identity.uid;
+  const userRef = db.collection('Users').doc(uid);
+  const userSnapshot = await userRef.get();
+  const userData = userSnapshot.exists ? userSnapshot.data() || {} : {};
+  const secretSnapshot = await db.collection('UserSecrets').doc(uid).get();
+  const secretData = secretSnapshot.exists ? secretSnapshot.data() || {} : {};
+  const fieldPath = admin.firestore.FieldPath;
+  const deleteValue = admin.firestore.FieldValue.delete();
+  const directChatIds = new Set();
+  const sharedChatIds = new Set();
+  const orphanChatIds = new Set();
+  const lastMessageDocuments = new Map();
+
+  // Gather chat IDs before deleting messages so direct-message history can be
+  // removed as a unit, while group and event history belonging to other people stays intact.
+  await forEachFirestoreQueryPage(
+    () => db.collection('LastMessages').where('participants', 'array-contains', uid),
+    (documents) => documents.forEach((document) => {
+      lastMessageDocuments.set(document.id, document);
+      sharedChatIds.add(document.id);
+      if (document.id.startsWith('dm_')) directChatIds.add(document.id);
+    }),
+  );
+
+  await forEachFirestoreQueryPage(
+    () => db.collection('Messages').where('senderId', '==', uid),
+    (documents) => documents.forEach((document) => {
+      const data = document.data() || {};
+      if (typeof data.matchId === 'string') {
+        sharedChatIds.add(data.matchId);
+        if (data.matchId.startsWith('dm_')) directChatIds.add(data.matchId);
+      }
+    }),
+  );
+
+  await forEachFirestoreQueryPage(
+    () => db.collection('Messages').where('participants', 'array-contains', uid),
+    (documents) => documents.forEach((document) => {
+      const matchId = document.data()?.matchId;
+      if (typeof matchId === 'string') {
+        sharedChatIds.add(matchId);
+        if (matchId.startsWith('dm_')) directChatIds.add(matchId);
+      }
+    }),
+  );
+
+  for (const chatId of sharedChatIds) {
+    if (lastMessageDocuments.has(chatId)) continue;
+    const preview = await db.collection('LastMessages').doc(chatId).get();
+    if (preview.exists) lastMessageDocuments.set(chatId, preview);
+  }
+
+  const deleteMessagesForChat = async (matchId) => mutateFirestoreQueryPages(
+    () => db.collection('Messages').where('matchId', '==', matchId),
+    (writer, document) => writer.delete(document.ref),
+  );
+  for (const chatId of directChatIds) {
+    await deleteMessagesForChat(chatId);
+    await db.collection('LastMessages').doc(chatId).delete().catch(() => {});
+  }
+
+  // Remove messages authored by the account from shared rooms. The IDs were
+  // captured above because this also makes the operation safe to retry.
+  await mutateFirestoreQueryPages(
+    () => db.collection('Messages').where('senderId', '==', uid),
+    (writer, document) => writer.delete(document.ref),
+  );
+
+  const groups = new Map();
+  for (const [field, operator] of [['members', 'array-contains'], ['pendingMembers', 'array-contains'], ['createdBy', '==']]) {
+    await forEachFirestoreQueryPage(
+      () => db.collection('Groups').where(field, operator, uid),
+      (documents) => documents.forEach((document) => groups.set(document.id, document)),
+    );
+  }
+  for (const document of groups.values()) {
+    const data = document.data() || {};
+    const members = Array.isArray(data.members) ? data.members.filter((member) => member !== uid) : [];
+    const pendingMembers = Array.isArray(data.pendingMembers) ? data.pendingMembers.filter((member) => member !== uid) : [];
+    const wasOwner = data.createdBy === uid;
+    if (members.length === 0) {
+      await db.recursiveDelete(document.ref);
+      orphanChatIds.add(`group_${document.id}`);
+    } else {
+      const update = { members, pendingMembers };
+      if (wasOwner) update.createdBy = members[0];
+      await document.ref.update(update);
+    }
+  }
+
+  const matches = new Map();
+  for (const field of ['players', 'pendingPlayers']) {
+    await forEachFirestoreQueryPage(
+      () => db.collection('Matches').where(field, 'array-contains', uid),
+      (documents) => documents.forEach((document) => matches.set(document.id, document)),
+    );
+  }
+  await forEachFirestoreQueryPage(
+    () => db.collection('Matches').where('leaderId', '==', uid),
+    (documents) => documents.forEach((document) => matches.set(document.id, document)),
+  );
+  for (const document of matches.values()) {
+    const data = document.data() || {};
+    const players = Array.isArray(data.players) ? data.players.filter((player) => player !== uid) : [];
+    const pendingPlayers = Array.isArray(data.pendingPlayers) ? data.pendingPlayers.filter((player) => player !== uid) : [];
+    const update = { players, pendingPlayers };
+    if (data.leaderId === uid) {
+      if (players.length === 0) {
+        await db.recursiveDelete(document.ref);
+        orphanChatIds.add(document.id);
+        continue;
+      }
+      update.leaderId = players[0];
+    }
+    await document.ref.update(update);
+  }
+
+  for (const chatId of orphanChatIds) {
+    await deleteMessagesForChat(chatId);
+    await db.collection('LastMessages').doc(chatId).delete().catch(() => {});
+  }
+
+  // Delete the account's own stories and remove its viewer, audience, and
+  // reaction entries from stories posted by other accounts.
+  await mutateFirestoreQueryPages(
+    () => db.collection('Statuses').where('userId', '==', uid),
+    (writer, document) => writer.delete(document.ref),
+  );
+  await mutateFirestoreQueryPages(
+    () => db.collection('Statuses').where('viewedBy', 'array-contains', uid),
+    (writer, document) => writer.update(document.ref, { viewedBy: admin.firestore.FieldValue.arrayRemove(uid) }),
+  );
+  await mutateFirestoreQueryPages(
+    () => db.collection('Statuses').where('visibleToUserIds', 'array-contains', uid),
+    (writer, document) => {
+      writer.update(document.ref, { visibleToUserIds: admin.firestore.FieldValue.arrayRemove(uid) });
+      writer.update(document.ref, new fieldPath('visibleToUserMap', uid), deleteValue);
+    },
+  );
+  await mutateFirestoreQueryPages(
+    () => db.collection('Statuses').where(new fieldPath('reactions', uid), '!=', null),
+    (writer, document) => writer.update(document.ref, new fieldPath('reactions', uid), deleteValue),
+  );
+
+  // Remove the account's identity from shared-message metadata and reactions.
+  for (const field of ['readBy', 'deliveredBy', 'deletedFor']) {
+    await mutateFirestoreQueryPages(
+      () => db.collection('Messages').where(field, 'array-contains', uid),
+      (writer, document) => writer.update(document.ref, { [field]: admin.firestore.FieldValue.arrayRemove(uid) }),
+    );
+  }
+  await mutateFirestoreQueryPages(
+    () => db.collection('Messages').where(new fieldPath('reactions', uid), '!=', null),
+    (writer, document) => writer.update(document.ref, new fieldPath('reactions', uid), deleteValue),
+  );
+  await mutateFirestoreQueryPages(
+    () => db.collection('Messages').where(new fieldPath('replyTo', 'senderId'), '==', uid),
+    (writer, document) => writer.update(document.ref, new fieldPath('replyTo'), deleteValue),
+  );
+
+  // Preserve previews in shared group/event rooms and recalculate a preview if
+  // the account's message was the latest one. Direct-message previews are removed above.
+  for (const [chatId, document] of lastMessageDocuments) {
+    if (directChatIds.has(chatId) || orphanChatIds.has(chatId)) continue;
+    const data = document.data() || {};
+    if (data.senderId === uid) {
+      const latest = await db.collection('Messages').where('matchId', '==', chatId).orderBy('createdAt', 'desc').limit(1).get();
+      if (latest.empty) {
+        await document.ref.delete().catch(() => {});
+      } else {
+        const latestMessage = latest.docs[0].data();
+        await document.ref.set({
+          ...latestMessage,
+          participants: Array.isArray(latestMessage.participants) ? latestMessage.participants.filter((participant) => participant !== uid) : [],
+          readBy: Array.isArray(latestMessage.readBy) ? latestMessage.readBy.filter((reader) => reader !== uid) : [],
+          deliveredBy: Array.isArray(latestMessage.deliveredBy) ? latestMessage.deliveredBy.filter((reader) => reader !== uid) : [],
+          deletedFor: Array.isArray(latestMessage.deletedFor) ? latestMessage.deletedFor.filter((reader) => reader !== uid) : [],
+        }, { merge: false });
+      }
+    } else {
+      const update = {
+        participants: Array.isArray(data.participants) ? data.participants.filter((participant) => participant !== uid) : [],
+        readBy: admin.firestore.FieldValue.arrayRemove(uid),
+        deliveredBy: admin.firestore.FieldValue.arrayRemove(uid),
+        deletedFor: admin.firestore.FieldValue.arrayRemove(uid),
+      };
+      update[`reactions.${uid}`] = deleteValue;
+      await document.ref.update(update).catch(() => {});
+    }
+  }
+
+  await mutateFirestoreQueryPages(
+    () => db.collection('ChatStreaks').where('participants', 'array-contains', uid),
+    (writer, document) => {
+      const data = document.data() || {};
+      const participants = Array.isArray(data.participants) ? data.participants.filter((participant) => participant !== uid) : [];
+      if (participants.length < 2) {
+        writer.delete(document.ref);
+        return;
+      }
+      const sendersByDay = Object.fromEntries(Object.entries(data.sendersByDay || {}).map(([day, senders]) => [day, Array.isArray(senders) ? senders.filter((sender) => sender !== uid) : []]));
+      const restoreUsesByMonth = Object.fromEntries(Object.entries(data.restoreUsesByMonth || {}).map(([month, uses]) => {
+        const nextUses = uses && typeof uses === 'object' && !Array.isArray(uses) ? { ...uses } : {};
+        delete nextUses[uid];
+        return [month, nextUses];
+      }));
+      writer.update(document.ref, { participants, sendersByDay, restoreUsesByMonth });
+    },
+  );
+
+  await mutateFirestoreQueryPages(
+    () => db.collection('TypingStatus').where(new fieldPath('users', uid), '!=', null),
+    (writer, document) => writer.update(document.ref, new fieldPath('users', uid), deleteValue),
+  );
+  await mutateFirestoreQueryPages(
+    () => db.collection('Users').where('blockedUsers', 'array-contains', uid),
+    (writer, document) => writer.update(document.ref, { blockedUsers: admin.firestore.FieldValue.arrayRemove(uid) }),
+  );
+  await mutateFirestoreQueryPages(
+    () => db.collection('Notifications').where('userId', '==', uid),
+    (writer, document) => writer.delete(document.ref),
+  );
+  await mutateFirestoreQueryPages(
+    () => db.collection('BadgeRequests').where('userId', '==', uid),
+    (writer, document) => writer.delete(document.ref),
+  );
+  await mutateFirestoreQueryPages(
+    () => db.collection('Notifications').where('targetId', '==', uid),
+    (writer, document) => writer.delete(document.ref),
+  );
+  await mutateFirestoreQueryPages(
+    () => db.collection('PasswordRecoveryChallenges').where('uid', '==', uid),
+    (writer, document) => writer.delete(document.ref),
+  );
+  await mutateFirestoreQueryPages(
+    () => db.collection('ClientConsoleIssues').where('reporterUid', '==', uid),
+    (writer, document) => writer.delete(document.ref),
+  );
+  await mutateFirestoreQueryPages(
+    () => db.collection('Announcements').where('acknowledgedBy', 'array-contains', uid),
+    (writer, document) => writer.update(document.ref, { acknowledgedBy: admin.firestore.FieldValue.arrayRemove(uid) }),
+  );
+  await mutateFirestoreQueryPages(
+    () => db.collection('Announcements').where(new fieldPath('replies', uid), '!=', null),
+    (writer, document) => writer.update(document.ref, new fieldPath('replies', uid), deleteValue),
+  );
+  await mutateFirestoreQueryPages(
+    () => db.collectionGroup('calls').where('peerId', '==', uid),
+    (writer, document) => writer.delete(document.ref),
+  );
+  for (const field of ['referredBy', 'referralUid', 'invitedBy']) {
+    await mutateFirestoreQueryPages(
+      () => db.collection('Users').where(field, '==', uid),
+      (writer, document) => writer.update(document.ref, { [field]: deleteValue }),
+    );
+  }
+
+  if (typeof userData.username === 'string' && userData.username) {
+    const usernameRef = db.collection('Usernames').doc(userData.username);
+    const usernameSnapshot = await usernameRef.get();
+    if (usernameSnapshot.exists && usernameSnapshot.data()?.userId === uid) await usernameRef.delete();
+  }
+  if (typeof userData.phone === 'string' && userData.phone) {
+    const cleanPhone = userData.phone.replace(/[\s-]/g, '');
+    const phoneKeyId = crypto.createHash('sha256').update(`phone:${cleanPhone}`).digest('hex');
+    recoveryMemoryLimiter.delete(phoneKeyId);
+    await db.collection('RecoveryRateLimits').doc(phoneKeyId).delete().catch(() => {});
+    await db.collection('BannedEntities').doc(cleanPhone).delete().catch(() => {});
+  }
+  const deviceId = normalizeDeviceIdValue(secretData.deviceId || userData.deviceId || '');
+  if (deviceId && !deviceId.includes('/')) await db.collection('BannedEntities').doc(deviceId).delete().catch(() => {});
+  await db.collection('BannedEntities').doc(uid).delete().catch(() => {});
+
+  const callDocuments = new Map();
+  for (const field of ['callerId', 'calleeId']) {
+    await forEachFirestoreQueryPage(
+      () => db.collection('WebRTCCalls').where(field, '==', uid),
+      (documents) => documents.forEach((document) => callDocuments.set(document.id, document)),
+    );
+  }
+  for (const document of callDocuments.values()) await db.recursiveDelete(document.ref);
+
+  CacheStore.delete(`User_${uid}`);
+  CacheStore.delete(`Users_${uid}`);
+  CacheStore.delete(`Admins_${uid}`);
+
+  // recursiveDelete also removes nested profile/session and call-history data.
+  for (const collectionName of ['Users', 'UserSecrets', 'Admins']) {
+    await db.recursiveDelete(db.collection(collectionName).doc(uid));
+  }
+  await db.recursiveDelete(db.collection('CallHistory').doc(uid));
+
+  try {
+    await admin.auth().deleteUser(uid);
+  } catch (error) {
+    if (error.code !== 'auth/user-not-found') throw error;
+  }
+
+  res.json({ success: true, deleted: true });
+}));
+
 app.post('/api/account/sync-device', asyncHandler(async (req, res) => {
   if (!db) return res.status(503).json({ error: 'DB not available' });
   const identity = await verifyFirebaseToken(req, res);
