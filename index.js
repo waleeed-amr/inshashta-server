@@ -9,7 +9,7 @@ const fs = require('fs');
 const path = require('path');
 // Keep these as static imports so Vercel's function tracer includes the
 // LiveKit SDK packages in the deployed serverless bundle.
-const { AccessToken } = require('livekit-server-sdk');
+const { AccessToken, WebhookReceiver } = require('livekit-server-sdk');
 const { TrackSource } = require('@livekit/protocol');
 require('dotenv').config();
 
@@ -40,9 +40,27 @@ if (
 }
 const app = express();
 app.use(cors());
+app.use('/api/livekit/webhook', express.raw({ type: 'application/webhook+json', limit: '1mb' }), (req, res, next) => {
+  if (Buffer.isBuffer(req.body)) {
+    req.rawBody = req.body.toString('utf8');
+    try {
+      req.body = JSON.parse(req.rawBody);
+    } catch {
+      return res.status(400).json({ error: 'Invalid webhook JSON' });
+    }
+  }
+  next();
+});
 // Base64 profile photos use this JSON route too, so preserve its 10 MB payload
 // ceiling while bounding the in-memory IP limiter separately below.
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({
+  limit: '10mb',
+  verify(req, res, buffer) {
+    if (req.originalUrl?.split('?')[0] === '/api/livekit/webhook') {
+      req.rawBody = buffer.toString('utf8');
+    }
+  },
+}));
 
 // ==========================================
 // 🛡️ SECURITY HEADERS (HELMET-LITE)
@@ -70,7 +88,7 @@ function getClientIp(req) {
 
 app.use((req, res, next) => {
   // Allow root health/warm checks unconditionally
-  if (req.path === '/' || req.path === '/api' || req.path === '/api/warm' || req.path === '/api/health') {
+  if (req.path === '/' || req.path === '/api' || req.path === '/api/warm' || req.path === '/api/health' || req.path === '/api/livekit/webhook') {
     return next();
   }
 
@@ -178,6 +196,126 @@ try {
 }
 
 const db = admin.apps.length ? admin.firestore() : null;
+
+function getLiveKitEventMillis(value, multiplier = 1000) {
+  const timestamp = Number(value || 0);
+  return Number.isFinite(timestamp) && timestamp > 0 ? timestamp * multiplier : 0;
+}
+
+function getFirestoreMillis(value) {
+  if (value?.toMillis) return value.toMillis();
+  if (value instanceof Date) return value.getTime();
+  return Number(value || 0);
+}
+
+function getGroupCallEventInfo(event) {
+  const room = event?.room;
+  const roomName = String(room?.name || '');
+  const roomSid = String(room?.sid || '');
+  if (!roomName.startsWith('group-') || !/^[A-Za-z0-9_-]{1,128}$/.test(roomSid)) return null;
+  const groupId = roomName.slice('group-'.length);
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(groupId)) return null;
+  const startedAt = getLiveKitEventMillis(room.creationTimeMs, 1)
+    || getLiveKitEventMillis(room.creationTime)
+    || getLiveKitEventMillis(event.createdAt)
+    || Date.now();
+  const eventAt = getLiveKitEventMillis(event.createdAt) || Date.now();
+  return { groupId, roomSid, room, startedAt, eventAt };
+}
+
+async function updateGroupCallPreviewIfCurrent(matchId, messageId, fields) {
+  const previewRef = db.collection('LastMessages').doc(matchId);
+  await db.runTransaction(async (transaction) => {
+    const preview = await transaction.get(previewRef);
+    if (!preview.exists || preview.data()?.previewMessageId !== messageId) return;
+    transaction.set(previewRef, fields, { merge: true });
+  });
+}
+
+async function writeLiveKitGroupCallJoin(event, info) {
+  const { groupId, roomSid, room, startedAt } = info;
+  const messageId = `group-call-${roomSid}`;
+  const messageRef = db.collection('Messages').doc(messageId);
+  const participant = event.participant || {};
+  const matchId = `group_${groupId}`;
+  let message;
+  await db.runTransaction(async (transaction) => {
+    const existing = await transaction.get(messageRef);
+    const previous = existing.exists ? existing.data() || {} : {};
+    const senderId = previous.senderId || String(participant.identity || '');
+    const senderName = previous.senderName && previous.senderName !== 'عضو'
+      ? previous.senderName
+      : String(participant.name || 'عضو').slice(0, 80);
+    const createdAt = previous.createdAt || admin.firestore.Timestamp.fromMillis(startedAt);
+    message = {
+      ...previous,
+      matchId,
+      senderId,
+      senderName,
+      type: 'group_call',
+      groupId,
+      callRoomSid: roomSid,
+      callStatus: previous.callStatus === 'ended' ? 'ended' : 'active',
+      callStartedAt: previous.callStartedAt || admin.firestore.Timestamp.fromMillis(startedAt),
+      callParticipantCount: Math.max(Number(previous.callParticipantCount) || 0, Number(room.numParticipants) || 1),
+      text: previous.callStatus === 'ended' ? 'انتهت الغرفة' : (
+        previous.text && previous.text !== 'عضو بدأ مكالمة جماعية' ? previous.text : `${senderName} بدأ مكالمة جماعية`
+      ),
+      createdAt,
+      readBy: Array.isArray(previous.readBy) ? previous.readBy : (senderId ? [senderId] : []),
+    };
+    transaction.set(messageRef, message, { merge: true });
+  });
+
+  const previewRef = db.collection('LastMessages').doc(matchId);
+  const messageMillis = getFirestoreMillis(message.createdAt);
+  await db.runTransaction(async (transaction) => {
+    const preview = await transaction.get(previewRef);
+    if (preview.exists) {
+      const current = preview.data() || {};
+      if (current.previewMessageId !== messageId && getFirestoreMillis(current.createdAt) > messageMillis) return;
+    }
+    transaction.set(previewRef, { ...message, previewMessageId: messageId }, { merge: false });
+  });
+}
+
+async function finishLiveKitGroupCall(event, info) {
+  const { groupId, roomSid, room, startedAt, eventAt } = info;
+  const messageId = `group-call-${roomSid}`;
+  const messageRef = db.collection('Messages').doc(messageId);
+  const matchId = `group_${groupId}`;
+  const participant = event.participant || {};
+  let endedMessage;
+  await db.runTransaction(async (transaction) => {
+    const existing = await transaction.get(messageRef);
+    const previous = existing.exists ? existing.data() || {} : {};
+    const participantCount = Math.max(Number(previous.callParticipantCount) || 0, Number(room.numParticipants) || 0);
+    const callStartedAtMs = getFirestoreMillis(previous.callStartedAt) || startedAt;
+    const callEndedAtMs = getFirestoreMillis(previous.callEndedAt) || eventAt;
+    const senderId = previous.senderId || String(participant.identity || '');
+    const senderName = previous.senderName || String(participant.name || 'مكالمة جماعية').slice(0, 80);
+    endedMessage = {
+      ...previous,
+      matchId,
+      senderId,
+      senderName,
+      type: 'group_call',
+      callMediaType: previous.callMediaType || 'audio',
+      groupId,
+      callRoomSid: roomSid,
+      callStatus: 'ended',
+      callStartedAt: admin.firestore.Timestamp.fromMillis(callStartedAtMs),
+      callEndedAt: admin.firestore.Timestamp.fromMillis(callEndedAtMs),
+      callDurationSeconds: Math.max(0, Math.floor((callEndedAtMs - callStartedAtMs) / 1000)),
+      callParticipantCount: participantCount,
+      text: 'انتهت الغرفة',
+      createdAt: previous.createdAt || admin.firestore.Timestamp.fromMillis(callStartedAtMs),
+      readBy: Array.isArray(previous.readBy) ? previous.readBy : (senderId ? [senderId] : []),
+    };
+    transaction.set(messageRef, endedMessage, { merge: true });
+  });
+  await updateGroupCallPreviewIfCurrent(matchId, messageId, endedMessage);
+}
 
 // ==========================================
 // 🔐 AUTHENTICATION & AUTHORIZATION HELPERS
@@ -1281,6 +1419,35 @@ app.post('/api/notify-delivered', async (req, res) => {
   }
 });
 
+app.post('/api/livekit/webhook', asyncHandler(async (req, res) => {
+  if (!db) return res.status(503).json({ error: 'Database unavailable' });
+  const apiKey = process.env.LIVEKIT_API_KEY;
+  const apiSecret = process.env.LIVEKIT_API_SECRET;
+  if (!apiKey || !apiSecret) return res.status(503).json({ error: 'LiveKit webhook verification is not configured' });
+  if (typeof req.rawBody !== 'string') return res.status(400).json({ error: 'Webhook body is unavailable' });
+
+  let event;
+  try {
+    const receiver = new WebhookReceiver(apiKey, apiSecret);
+    event = await receiver.receive(req.rawBody, req.get('Authorization'));
+  } catch (error) {
+    console.warn('[LiveKit Webhook] Signature verification failed:', error?.message || 'invalid webhook');
+    return res.status(401).json({ error: 'Invalid LiveKit webhook signature' });
+  }
+
+  const info = getGroupCallEventInfo(event);
+  if (!info) return res.json({ success: true, ignored: true });
+  if (event.event === 'room_started' || event.event === 'participant_joined') {
+    await writeLiveKitGroupCallJoin(event, info);
+  } else if (event.event === 'participant_left' && Number(info.room.numParticipants) === 0) {
+    await finishLiveKitGroupCall(event, info);
+  } else if (event.event === 'room_finished') {
+    await finishLiveKitGroupCall(event, info);
+  }
+
+  return res.json({ success: true });
+}));
+
 app.post('/api/livekit/token', async (req, res) => {
   res.set('Cache-Control', 'no-store, private');
   if (!db || !admin.apps.length) return res.status(503).json({ error: 'Authentication service is unavailable' });
@@ -1489,20 +1656,50 @@ app.post('/api/livekit/invite', async (req, res) => {
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
     };
     if (isGroupCall) {
-      const messageId = `group-call-${crypto.randomUUID()}`;
-      const eventMessage = {
-        matchId,
-        senderId: caller.uid,
-        senderName: String(callerData.name || caller.name || 'عضو').slice(0, 80),
-        type: 'group_call',
-        callMediaType: mediaType,
-        groupId,
-        text: `${callerData.name || caller.name || 'عضو'} بدأ مكالمة ${mediaType === 'video' ? 'فيديو' : 'صوتية'} جماعية`,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-        readBy: [caller.uid],
-      };
-      await db.collection('Messages').doc(messageId).set(eventMessage);
-      await db.collection('LastMessages').doc(matchId).set(eventMessage, { merge: true });
+      const roomSid = typeof req.body?.roomSid === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(req.body.roomSid)
+        ? req.body.roomSid
+        : '';
+      const messageId = `group-call-${roomSid || crypto.randomUUID()}`;
+      const messageRef = db.collection('Messages').doc(messageId);
+      let eventMessage;
+      await db.runTransaction(async (transaction) => {
+        const existingMessage = await transaction.get(messageRef);
+        const previousMessage = existingMessage.exists ? existingMessage.data() || {} : {};
+        const createdAt = previousMessage.createdAt || admin.firestore.Timestamp.now();
+        const isEnded = previousMessage.callStatus === 'ended';
+        eventMessage = {
+          ...previousMessage,
+          matchId,
+          senderId: previousMessage.senderId || caller.uid,
+          senderName: (!previousMessage.senderName || previousMessage.senderName === 'عضو')
+            ? String(callerData.name || caller.name || 'عضو').slice(0, 80)
+            : previousMessage.senderName,
+          type: 'group_call',
+          callMediaType: previousMessage.callMediaType || mediaType,
+          groupId,
+          callStatus: isEnded ? 'ended' : 'active',
+          callStartedAt: previousMessage.callStartedAt || createdAt,
+          callParticipantCount: Math.max(Number(previousMessage.callParticipantCount) || 0, 1),
+          text: isEnded ? 'انتهت الغرفة' : (
+            previousMessage.text && previousMessage.text !== 'عضو بدأ مكالمة جماعية'
+              ? previousMessage.text
+              : `${callerData.name || caller.name || 'عضو'} بدأ مكالمة ${mediaType === 'video' ? 'فيديو' : 'صوتية'} جماعية`
+          ),
+          createdAt,
+          readBy: Array.isArray(previousMessage.readBy) ? previousMessage.readBy : [caller.uid],
+        };
+        if (roomSid) eventMessage.callRoomSid = roomSid;
+        transaction.set(messageRef, eventMessage, { merge: true });
+      });
+      const previewRef = db.collection('LastMessages').doc(matchId);
+      await db.runTransaction(async (transaction) => {
+        const preview = await transaction.get(previewRef);
+        if (preview.exists) {
+          const current = preview.data() || {};
+          if (current.previewMessageId !== messageId && getFirestoreMillis(current.createdAt) > getFirestoreMillis(createdAt)) return;
+        }
+        transaction.set(previewRef, { ...eventMessage, previewMessageId: messageId }, { merge: false });
+      });
     }
     const unregisteredInvitees = invitees.filter(({ data }) => !(typeof data.fcmToken === 'string' && data.fcmToken.length > 0));
     for (let offset = 0; offset < unregisteredInvitees.length; offset += 400) {
