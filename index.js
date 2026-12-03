@@ -1786,7 +1786,7 @@ app.post('/api/call-notification-action', async (req, res) => {
     if (!db || !admin.apps.length) return res.status(503).json({ error: 'DB not available' });
     const { callId, action, actionToken } = req.body || {};
     if (typeof callId !== 'string' || !callId.startsWith('call_') || callId.length > 320 || callId.includes('/')
-      || !['alert', 'end'].includes(action)) {
+      || !['alert', 'decline', 'end'].includes(action)) {
       return res.status(400).json({ error: 'Invalid call action' });
     }
     const claims = verifyCallNotificationActionToken(actionToken, callId, action);
@@ -1829,6 +1829,50 @@ app.post('/api/call-notification-action', async (req, res) => {
   } catch (error) {
     console.warn('[Call Notification Action] Could not apply call action:', error.code || error.message);
     return res.status(500).json({ error: 'Could not apply call action' });
+  }
+});
+
+app.post('/api/calls/request-ice-restart', async (req, res) => {
+  try {
+    if (!db || !admin.apps.length) return res.status(503).json({ error: 'DB not available' });
+    const identity = await verifyFirebaseToken(req, res);
+    if (!identity) return;
+
+    const callId = req.body?.callId;
+    if (typeof callId !== 'string' || !callId.startsWith('call_') || callId.length > 320 || callId.includes('/')) {
+      return res.status(400).json({ error: 'Valid callId is required' });
+    }
+
+    const callRef = db.collection('WebRTCCalls').doc(callId);
+    const restartId = `${Date.now()}_${identity.uid}`;
+    const outcome = await db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(callRef);
+      if (!snapshot.exists) return { status: 'not_found' };
+      const call = snapshot.data();
+      if (![call.callerId, call.calleeId].includes(identity.uid)) return { status: 'forbidden' };
+      if (!['connecting', 'connected'].includes(call.status)) return { status: 'inactive' };
+      // If an un-answered restart was already requested within the last 4s, reuse it.
+      const updatedMs = call.updatedAt?.toMillis?.() || 0;
+      if (call.restartId && !call.restartAnswer && Date.now() - updatedMs < 4000) {
+        return { status: 'already_pending', restartId: call.restartId };
+      }
+      transaction.update(callRef, {
+        restartId,
+        restartRequester: call.callerId,
+        restartOffer: null,
+        restartAnswer: null,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+      return { status: 'requested', restartId };
+    });
+
+    if (outcome.status === 'not_found') return res.status(404).json({ error: 'Call not found' });
+    if (outcome.status === 'forbidden') return res.status(403).json({ error: 'Not a call participant' });
+    if (outcome.status === 'inactive') return res.status(409).json({ error: 'Call is not active' });
+    return res.json({ success: true, ...outcome });
+  } catch (error) {
+    console.warn('[ICE Restart] Could not coordinate restart:', error?.message || error);
+    return res.status(500).json({ error: 'Could not request ICE restart' });
   }
 });
 
